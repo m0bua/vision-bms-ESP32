@@ -27,7 +27,9 @@ def _format_stamp(epoch_ns):
 
 
 def _latest_source_mtime_ns():
-    candidates = [PROJECT_DIR / "platformio.ini"]
+    candidates = [PROJECT_DIR / "platformio.ini", PROJECT_DIR / "build_version.py"]
+    candidates.extend(PROJECT_DIR.glob("platformio_*.ini"))
+    candidates.extend(PROJECT_DIR.glob("partitions_*.csv"))
     for folder_name in ("src", "lib"):
         folder = PROJECT_DIR / folder_name
         if not folder.exists():

@@ -8,8 +8,15 @@
 #include <driver/twai.h>
 #include <stdarg.h>
 #include <cstring>
+#include <math.h>
 #include "build_info_generated.h"
 #include "daly_ble_scan.h"
+
+#if CONFIG_IDF_TARGET_ESP32C3
+#define BMS_SERIAL Serial1
+#else
+#define BMS_SERIAL Serial2
+#endif
 
 #ifndef BUILD_VERSION_STRING
 #define BUILD_VERSION_STRING "unknown"
@@ -67,6 +74,7 @@ struct RuntimeConfig
   uint8_t bmsTxPin;
   uint8_t canRxPin;
   uint8_t canTxPin;
+  bool enableBms;
   bool enableDeyeCan;
 
   uint8_t preferredBmsId;
@@ -86,13 +94,74 @@ struct RuntimeConfig
   char balancerModel[20];
   char dalyBleAddress[18];
   uint8_t dalyBleAddressType;
+  char balancerPassword[17];
   char inverterModel[16];
 
+  char authUsername[33];
   char authPassword[65];
   bool requireLocalPassword;
+  bool dashboardAlwaysPublic;
 
   char customCss[CUSTOM_CSS_MAX_LEN];
 };
+
+struct JkSettingDescriptor
+{
+  uint8_t command;
+  const char *label;
+  const char *unit;
+  float rawPerUnit;
+  float minimum;
+  float maximum;
+  float step;
+};
+
+constexpr JkSettingDescriptor JK_SETTING_DESCRIPTORS[] = {
+    {0x01, "Smart sleep voltage", "V", 1000.0f, 1.0f, 5.0f, 0.001f},
+    {0x02, "Cell undervoltage protection", "V", 1000.0f, 1.0f, 5.0f, 0.001f},
+    {0x03, "Cell undervoltage recovery", "V", 1000.0f, 1.0f, 5.0f, 0.001f},
+    {0x04, "Cell overvoltage protection", "V", 1000.0f, 1.0f, 5.0f, 0.001f},
+    {0x05, "Cell overvoltage recovery", "V", 1000.0f, 1.0f, 5.0f, 0.001f},
+    {0x06, "Balance delta threshold", "mV", 1.0f, 1.0f, 1000.0f, 1.0f},
+    {0x07, "SOC 100% voltage", "V", 1000.0f, 1.0f, 5.0f, 0.001f},
+    {0x08, "SOC 0% voltage", "V", 1000.0f, 1.0f, 5.0f, 0.001f},
+    {0x09, "Charge request voltage", "V", 1000.0f, 1.0f, 5.0f, 0.001f},
+    {0x0A, "Float request voltage", "V", 1000.0f, 1.0f, 5.0f, 0.001f},
+    {0x0B, "Power off voltage", "V", 1000.0f, 1.0f, 5.0f, 0.001f},
+    {0x0C, "Maximum charge current", "A", 1000.0f, 0.1f, 1000.0f, 0.1f},
+    {0x0D, "Charge overcurrent delay", "s", 1.0f, 0.0f, 3600.0f, 1.0f},
+    {0x0E, "Charge overcurrent recovery", "s", 1.0f, 0.0f, 3600.0f, 1.0f},
+    {0x0F, "Maximum discharge current", "A", 1000.0f, 0.1f, 1000.0f, 0.1f},
+    {0x10, "Discharge overcurrent delay", "s", 1.0f, 0.0f, 3600.0f, 1.0f},
+    {0x11, "Discharge overcurrent recovery", "s", 1.0f, 0.0f, 3600.0f, 1.0f},
+    {0x12, "Short circuit recovery", "s", 1.0f, 0.0f, 3600.0f, 1.0f},
+    {0x13, "Maximum balance current", "A", 1000.0f, 0.1f, 20.0f, 0.1f},
+    {0x14, "Charge overtemperature protection", "°C", 10.0f, -50.0f, 150.0f, 0.1f},
+    {0x15, "Charge overtemperature recovery", "°C", 10.0f, -50.0f, 150.0f, 0.1f},
+    {0x16, "Discharge overtemperature protection", "°C", 10.0f, -50.0f, 150.0f, 0.1f},
+    {0x17, "Discharge overtemperature recovery", "°C", 10.0f, -50.0f, 150.0f, 0.1f},
+    {0x18, "Charge undertemperature protection", "°C", 10.0f, -100.0f, 100.0f, 0.1f},
+    {0x19, "Charge undertemperature recovery", "°C", 10.0f, -100.0f, 100.0f, 0.1f},
+    {0x1A, "MOS overtemperature protection", "°C", 10.0f, -50.0f, 150.0f, 0.1f},
+    {0x1B, "MOS overtemperature recovery", "°C", 10.0f, -50.0f, 150.0f, 0.1f},
+    {0x1C, "Configured cell count", "cells", 1.0f, 4.0f, 32.0f, 1.0f},
+    {0x20, "Nominal battery capacity", "Ah", 1000.0f, 0.1f, 10000.0f, 0.1f},
+    {0x21, "Short circuit protection delay", "µs", 1.0f, 0.0f, 1000.0f, 1.0f},
+    {0x22, "Balance start voltage", "V", 1000.0f, 1.0f, 5.0f, 0.001f},
+};
+
+bool jkCommandSupported(const BmsBleSnapshot &snapshot, uint8_t command)
+{
+  return snapshot.deviceInfoValid && (snapshot.supportedCommands[command / 8] & (uint8_t)(1U << (command % 8))) != 0;
+}
+
+const JkSettingDescriptor *findJkSettingDescriptor(uint8_t command)
+{
+  for (const JkSettingDescriptor &descriptor : JK_SETTING_DESCRIPTORS)
+    if (descriptor.command == command)
+      return &descriptor;
+  return nullptr;
+}
 
 RuntimeConfig cfg;
 Preferences configPrefs;
@@ -101,6 +170,12 @@ bool portalActive = false;
 bool configLoaded = false;
 bool rebootPending = false;
 unsigned long rebootAtMs = 0;
+bool balancerWriteAuditPending = false;
+uint16_t balancerWriteAuditStartMv = 0;
+uint16_t balancerWriteAuditDeltaMv = 0;
+uint32_t balancerWriteAuditQueuedMs = 0;
+uint32_t balancerWriteAuditEvent = 0;
+uint8_t balancerWriteAuditState = 0; // 0 idle, 1 pending, 2 confirmed, 3 mismatch, 4 timeout
 
 struct BmsSnapshot
 {
@@ -160,16 +235,19 @@ extern const char SETUP_HTML[] PROGMEM;
 
 void handleSetup();
 void handleDashboard();
+void handleDashboardData();
 void handleBalancer();
 void handleLogs();
 String buildTopNavHtml(const char *activePage);
 String buildBadgeHtml();
 void handleFirmwareUpdate();
 void handleFirmwareUpdateUpload();
+void handleBmsControl();
+void handleJkBalancerSettings();
 
 uint8_t configuredBmsBleModel()
 {
-  if (strcmp(cfg.bmsTransport, "bluetooth") != 0)
+  if (!cfg.enableBms || strcmp(cfg.bmsTransport, "bluetooth") != 0)
     return BMS_BLE_MODEL_NONE;
   if (strcmp(cfg.bmsModel, "jkong") == 0)
     return BMS_BLE_MODEL_JKONG;
@@ -225,7 +303,7 @@ BmsDebugState dbg;
 
 struct DebugLogState
 {
-  static constexpr uint8_t TAG_BUCKET_COUNT = 11;
+  static constexpr uint8_t TAG_BUCKET_COUNT = 12;
   char lines[TAG_BUCKET_COUNT][DEBUG_LOG_STORAGE_CAPACITY][DEBUG_LOG_LINE_MAX] = {};
   uint32_t times[TAG_BUCKET_COUNT][DEBUG_LOG_STORAGE_CAPACITY] = {};
   uint16_t count[TAG_BUCKET_COUNT] = {};
@@ -308,7 +386,9 @@ String formatIntArray(const int *values, uint8_t count)
   String out;
   for (uint8_t i = 0; i < count; i++)
   {
-    if (i > 0)
+    if (values[i] == INT16_MIN)
+      continue;
+    if (!out.isEmpty())
       out += ", ";
     out += String(values[i]);
   }
@@ -405,11 +485,27 @@ void setDefaultConfig()
 {
   memset(&cfg, 0, sizeof(cfg));
   cfg.wifiHidden = false;
+#if CONFIG_IDF_TARGET_ESP32C3
+  cfg.bmsDePin = 4;
+  cfg.bmsRxPin = 5;
+  cfg.bmsTxPin = 6;
+  cfg.canRxPin = 7;
+  cfg.canTxPin = 10;
+#elif CONFIG_IDF_TARGET_ESP32S3
+  // Keep the native USB pins (GPIO 19/20) clear on ESP32-S3 SuperMini.
+  cfg.bmsDePin = 4;
+  cfg.bmsRxPin = 5;
+  cfg.bmsTxPin = 6;
+  cfg.canRxPin = 7;
+  cfg.canTxPin = 10;
+#else
   cfg.bmsDePin = 4;
   cfg.bmsRxPin = 16;
   cfg.bmsTxPin = 17;
   cfg.canRxPin = 18;
   cfg.canTxPin = 19;
+#endif
+  cfg.enableBms = true;
   cfg.enableDeyeCan = true;
   cfg.preferredBmsId = 16;
   cfg.bmsIdMin = 1;
@@ -426,9 +522,12 @@ void setDefaultConfig()
   copyStringField(cfg.balancerModel, "daly_ble");
   cfg.dalyBleAddress[0] = '\0';
   cfg.dalyBleAddressType = 0;
+  copyStringField(cfg.balancerPassword, "123456");
   copyStringField(cfg.inverterModel, "deye_can");
+  copyStringField(cfg.authUsername, "admin");
   cfg.authPassword[0] = '\0';
   cfg.requireLocalPassword = false;
+  cfg.dashboardAlwaysPublic = false;
   cfg.customCss[0] = '\0';
 }
 
@@ -482,6 +581,12 @@ void sanitizeConfig()
   if (strcmp(cfg.inverterModel, "deye_can") != 0)
     copyStringField(cfg.inverterModel, "deye_can");
   cfg.dalyBleAddress[sizeof(cfg.dalyBleAddress) - 1] = '\0';
+  cfg.balancerPassword[sizeof(cfg.balancerPassword) - 1] = '\0';
+  if (cfg.balancerPassword[0] == '\0')
+    copyStringField(cfg.balancerPassword, "123456");
+  cfg.authUsername[sizeof(cfg.authUsername) - 1] = '\0';
+  if (cfg.authUsername[0] == '\0')
+    copyStringField(cfg.authUsername, "admin");
   cfg.authPassword[sizeof(cfg.authPassword) - 1] = '\0';
   if (cfg.authPassword[0] == '\0')
     cfg.requireLocalPassword = false;
@@ -513,12 +618,27 @@ bool loadConfig()
   copyStringField(cfg.wifiPassword, wifiPassword);
   copyStringField(cfg.customCss, customCss);
   cfg.wifiHidden = configPrefs.getBool("wifi_hidden", false);
+#if CONFIG_IDF_TARGET_ESP32C3
+  cfg.bmsDePin = (uint8_t)configPrefs.getUChar("bms_de_pin", 4);
+  cfg.bmsRxPin = (uint8_t)configPrefs.getUChar("bms_rx_pin", 5);
+  cfg.bmsTxPin = (uint8_t)configPrefs.getUChar("bms_tx_pin", 6);
+  cfg.canRxPin = (uint8_t)configPrefs.getUChar("can_rx_pin", 7);
+  cfg.canTxPin = (uint8_t)configPrefs.getUChar("can_tx_pin", 10);
+#elif CONFIG_IDF_TARGET_ESP32S3
+  cfg.bmsDePin = (uint8_t)configPrefs.getUChar("bms_de_pin", 4);
+  cfg.bmsRxPin = (uint8_t)configPrefs.getUChar("bms_rx_pin", 5);
+  cfg.bmsTxPin = (uint8_t)configPrefs.getUChar("bms_tx_pin", 6);
+  cfg.canRxPin = (uint8_t)configPrefs.getUChar("can_rx_pin", 7);
+  cfg.canTxPin = (uint8_t)configPrefs.getUChar("can_tx_pin", 10);
+#else
   cfg.bmsDePin = (uint8_t)configPrefs.getUChar("bms_de_pin", 4);
   cfg.bmsRxPin = (uint8_t)configPrefs.getUChar("bms_rx_pin", 16);
   cfg.bmsTxPin = (uint8_t)configPrefs.getUChar("bms_tx_pin", 17);
   cfg.canRxPin = (uint8_t)configPrefs.getUChar("can_rx_pin", 18);
   cfg.canTxPin = (uint8_t)configPrefs.getUChar("can_tx_pin", 19);
+#endif
   cfg.enableDeyeCan = configPrefs.getBool("enable_can", true);
+  cfg.enableBms = configPrefs.getBool("bms_enable", true);
   cfg.preferredBmsId = (uint8_t)configPrefs.getUChar("pref_bms_id", 16);
   cfg.bmsIdMin = (uint8_t)configPrefs.getUChar("bms_id_min", 1);
   cfg.bmsIdMax = (uint8_t)configPrefs.getUChar("bms_id_max", 16);
@@ -535,10 +655,13 @@ bool loadConfig()
   String dalyBleAddress = configPrefs.getString("daly_ble_mac", "");
   copyStringField(cfg.dalyBleAddress, dalyBleAddress);
   cfg.dalyBleAddressType = configPrefs.getUChar("daly_ble_type", 0);
+  copyStringField(cfg.balancerPassword, configPrefs.getString("bal_password", "123456"));
   copyStringField(cfg.inverterModel, configPrefs.getString("inv_model", "deye_can"));
+  copyStringField(cfg.authUsername, configPrefs.getString("auth_username", "admin"));
   String authPassword = configPrefs.getString("auth_password", "");
   copyStringField(cfg.authPassword, authPassword);
   cfg.requireLocalPassword = configPrefs.getBool("auth_local", false);
+  cfg.dashboardAlwaysPublic = configPrefs.getBool("dash_public", false);
   configPrefs.end();
 
   sanitizeConfig();
@@ -560,6 +683,7 @@ void saveConfig()
   configPrefs.putUChar("can_rx_pin", cfg.canRxPin);
   configPrefs.putUChar("can_tx_pin", cfg.canTxPin);
   configPrefs.putBool("enable_can", cfg.enableDeyeCan);
+  configPrefs.putBool("bms_enable", cfg.enableBms);
   configPrefs.putUChar("pref_bms_id", cfg.preferredBmsId);
   configPrefs.putUChar("bms_id_min", cfg.bmsIdMin);
   configPrefs.putUChar("bms_id_max", cfg.bmsIdMax);
@@ -575,9 +699,12 @@ void saveConfig()
   configPrefs.putString("bal_model", cfg.balancerModel);
   configPrefs.putString("daly_ble_mac", cfg.dalyBleAddress);
   configPrefs.putUChar("daly_ble_type", cfg.dalyBleAddressType);
+  configPrefs.putString("bal_password", cfg.balancerPassword);
   configPrefs.putString("inv_model", cfg.inverterModel);
+  configPrefs.putString("auth_username", cfg.authUsername);
   configPrefs.putString("auth_password", cfg.authPassword);
   configPrefs.putBool("auth_local", cfg.requireLocalPassword);
+  configPrefs.putBool("dash_public", cfg.dashboardAlwaysPublic);
   configPrefs.putString("custom_css", cfg.customCss);
   configPrefs.end();
   configLoaded = true;
@@ -615,6 +742,7 @@ String failReasonText(BmsFailReason reason)
 constexpr const char *LOG_TAG_NAMES[DebugLogState::TAG_BUCKET_COUNT] = {
     "BMS",
     "CAN",
+    "BAL",
     "STAT",
     "CFG",
     "BOOT",
@@ -903,6 +1031,12 @@ void debugPrintf(const char *fmt, ...)
   va_start(args, fmt);
   vsnprintf(buffer, sizeof(buffer), fmt, args);
   va_end(args);
+  if ((!cfg.enableBms && strncmp(buffer, "[BMS", 4) == 0) ||
+      (!cfg.enableDalyBalancerBt && (strncmp(buffer, "[BAL]", 5) == 0 || strncmp(buffer, "[DALY-BLE]", 10) == 0)) ||
+      (!cfg.enableDeyeCan && strncmp(buffer, "[CAN]", 5) == 0))
+  {
+    return;
+  }
   appendDebugLog(buffer);
   broadcastLogLineToStream(buffer);
   if (!ENABLE_DEBUG_SERIAL)
@@ -1680,9 +1814,9 @@ bool requestBmsData(uint8_t slaveId)
   dbg.lastPollStartMs = millis();
   bms.lastTriedSlaveId = slaveId;
 
-  while (Serial2.available())
+  while (BMS_SERIAL.available())
   {
-    Serial2.read();
+    BMS_SERIAL.read();
   }
 
   uint8_t req[8] = {slaveId, 0x03, 0x00, 0x00, 0x00, BMS_REG_COUNT, 0x00, 0x00};
@@ -1693,8 +1827,8 @@ bool requestBmsData(uint8_t slaveId)
 
   digitalWrite(cfg.bmsDePin, HIGH);
   delayMicroseconds(50);
-  Serial2.write(req, 8);
-  Serial2.flush();
+  BMS_SERIAL.write(req, 8);
+  BMS_SERIAL.flush();
   delayMicroseconds(50);
   digitalWrite(cfg.bmsDePin, LOW);
 
@@ -1703,9 +1837,9 @@ bool requestBmsData(uint8_t slaveId)
   unsigned long start = millis();
   while (millis() - start < 250 && idx < (int)sizeof(res))
   {
-    if (Serial2.available())
+    if (BMS_SERIAL.available())
     {
-      res[idx++] = Serial2.read();
+      res[idx++] = BMS_SERIAL.read();
     }
     delay(1);
   }
@@ -1823,8 +1957,8 @@ bool readJkModbusBlock(uint8_t slaveId, uint16_t address, uint16_t count, uint16
 {
   if (count == 0 || count > 100 || registers == nullptr)
     return false;
-  while (Serial2.available())
-    Serial2.read();
+  while (BMS_SERIAL.available())
+    BMS_SERIAL.read();
 
   uint8_t request[8] = {slaveId, 0x03, (uint8_t)(address >> 8), (uint8_t)address, (uint8_t)(count >> 8), (uint8_t)count, 0, 0};
   const uint16_t requestCrc = getModbusCRC(request, 6);
@@ -1832,8 +1966,8 @@ bool readJkModbusBlock(uint8_t slaveId, uint16_t address, uint16_t count, uint16
   request[7] = requestCrc >> 8;
   digitalWrite(cfg.bmsDePin, HIGH);
   delayMicroseconds(50);
-  Serial2.write(request, sizeof(request));
-  Serial2.flush();
+  BMS_SERIAL.write(request, sizeof(request));
+  BMS_SERIAL.flush();
   delayMicroseconds(50);
   digitalWrite(cfg.bmsDePin, LOW);
 
@@ -1843,9 +1977,9 @@ bool readJkModbusBlock(uint8_t slaveId, uint16_t address, uint16_t count, uint16
   const uint32_t started = millis();
   while (millis() - started < 250 && received < sizeof(response))
   {
-    if (Serial2.available())
+    if (BMS_SERIAL.available())
     {
-      response[received++] = Serial2.read();
+      response[received++] = BMS_SERIAL.read();
       if (received == 3 && response[2] != count * 2)
       {
         expected = 0;
@@ -1875,6 +2009,50 @@ bool readJkModbusBlock(uint8_t slaveId, uint16_t address, uint16_t count, uint16
     return false;
   for (uint16_t i = 0; i < count; ++i)
     registers[i] = (uint16_t)((response[3 + i * 2] << 8) | response[4 + i * 2]);
+  return true;
+}
+
+bool writeJkModbusU32(uint8_t slaveId, uint16_t address, uint32_t value)
+{
+  uint8_t request[13] = {slaveId, 0x10, (uint8_t)(address >> 8), (uint8_t)address,
+                         0x00, 0x02, 0x04, (uint8_t)(value >> 24), (uint8_t)(value >> 16),
+                         (uint8_t)(value >> 8), (uint8_t)value, 0, 0};
+  const uint16_t crc = getModbusCRC(request, 11);
+  request[11] = crc & 0xFF;
+  request[12] = crc >> 8;
+  while (BMS_SERIAL.available()) BMS_SERIAL.read();
+  digitalWrite(cfg.bmsDePin, HIGH);
+  delayMicroseconds(50);
+  BMS_SERIAL.write(request, sizeof(request));
+  BMS_SERIAL.flush();
+  delayMicroseconds(50);
+  digitalWrite(cfg.bmsDePin, LOW);
+  uint8_t response[8] = {};
+  size_t received = 0;
+  const uint32_t started = millis();
+  while (millis() - started < 250 && received < sizeof(response))
+  {
+    if (BMS_SERIAL.available()) response[received++] = BMS_SERIAL.read();
+    else delay(1);
+  }
+  if (received != sizeof(response) || response[0] != slaveId || response[1] != 0x10 ||
+      response[2] != request[2] || response[3] != request[3] || response[4] != 0 || response[5] != 2)
+    return false;
+  return getModbusCRC(response, 6) == (uint16_t)(response[6] | (response[7] << 8));
+}
+
+bool sendDalyControl(uint8_t command, bool enabled)
+{
+  uint8_t request[13] = {0xA5, 0x80, command, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  request[4] = enabled ? 0 : 1;
+  for (uint8_t i = 0; i < 12; ++i) request[12] += request[i];
+  while (BMS_SERIAL.available()) BMS_SERIAL.read();
+  digitalWrite(cfg.bmsDePin, HIGH);
+  delayMicroseconds(50);
+  BMS_SERIAL.write(request, sizeof(request));
+  BMS_SERIAL.flush();
+  delayMicroseconds(50);
+  digitalWrite(cfg.bmsDePin, LOW);
   return true;
 }
 
@@ -1947,15 +2125,15 @@ bool requestJkongWiredBms()
 
 bool requestDalyUartFrame(uint8_t command, uint8_t *frame)
 {
-  while (Serial2.available())
-    Serial2.read();
+  while (BMS_SERIAL.available())
+    BMS_SERIAL.read();
   uint8_t request[13] = {0xA5, 0x80, command, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0};
   for (uint8_t i = 0; i < 12; ++i)
     request[12] += request[i];
   digitalWrite(cfg.bmsDePin, HIGH);
   delayMicroseconds(50);
-  Serial2.write(request, sizeof(request));
-  Serial2.flush();
+  BMS_SERIAL.write(request, sizeof(request));
+  BMS_SERIAL.flush();
   delayMicroseconds(50);
   digitalWrite(cfg.bmsDePin, LOW);
 
@@ -1963,9 +2141,9 @@ bool requestDalyUartFrame(uint8_t command, uint8_t *frame)
   const uint32_t started = millis();
   while (millis() - started < 200 && received < 13)
   {
-    if (Serial2.available())
+    if (BMS_SERIAL.available())
     {
-      const uint8_t value = Serial2.read();
+      const uint8_t value = BMS_SERIAL.read();
       if (received == 0 && value != 0xA5)
         continue;
       frame[received++] = value;
@@ -1991,9 +2169,9 @@ bool readDalyUartResponseFrame(uint8_t command, uint8_t *frame, uint32_t timeout
   const uint32_t started = millis();
   while (millis() - started < timeoutMs && received < 13)
   {
-    if (Serial2.available())
+    if (BMS_SERIAL.available())
     {
-      const uint8_t value = Serial2.read();
+      const uint8_t value = BMS_SERIAL.read();
       if (received == 0 && value != 0xA5)
         continue;
       frame[received++] = value;
@@ -2197,12 +2375,17 @@ String buildSetupHtml()
   html.replace("__WIFI_SSID__", htmlEscape(String(cfg.wifiSsid)));
   html.replace("__WIFI_HIDDEN_CHECKED__", cfg.wifiHidden ? "checked" : "");
   html.replace("__AUTH_LOCAL_CHECKED__", cfg.requireLocalPassword ? "checked" : "");
+  html.replace("__DASH_PUBLIC_CHECKED__", cfg.dashboardAlwaysPublic ? "checked" : "");
+  html.replace("__AUTH_USERNAME__", htmlEscape(String(cfg.authUsername)));
   html.replace("__AUTH_PASSWORD_STATE__", cfg.authPassword[0] ? "Configured" : "Not set; remote access is blocked");
+  html.replace("__ENABLE_BMS_CHECKED__", cfg.enableBms ? "checked" : "");
   html.replace("__ENABLE_CAN_CHECKED__", cfg.enableDeyeCan ? "checked" : "");
   html.replace("__ENABLE_DALY_BT_CHECKED__", cfg.enableDalyBalancerBt ? "checked" : "");
   html.replace("__BMS_MODEL_VISION_SELECTED__", strcmp(cfg.bmsModel, "vision_modbus") == 0 ? "selected" : "");
   html.replace("__BMS_MODEL_JKONG_SELECTED__", strcmp(cfg.bmsModel, "jkong") == 0 ? "selected" : "");
   html.replace("__BMS_MODEL_DALY_SELECTED__", strcmp(cfg.bmsModel, "daly") == 0 ? "selected" : "");
+  html.replace("__BMS_MODEL_DATA__", cfg.bmsModel);
+  html.replace("__BMS_BT_DISABLED__", strcmp(cfg.bmsModel, "vision_modbus") == 0 ? "disabled hidden" : "");
   html.replace("__BMS_TRANSPORT_BLUETOOTH_SELECTED__", strcmp(cfg.bmsTransport, "bluetooth") == 0 ? "selected" : "");
   html.replace("__BMS_TRANSPORT_WIRED_SELECTED__", strcmp(cfg.bmsTransport, "wired") == 0 ? "selected" : "");
   html.replace("__JK_BMS_ADDRESS__", String(cfg.jkBmsAddress));
@@ -2222,6 +2405,7 @@ String buildSetupHtml()
   html.replace("__LOG_BUFFER_SIZE_MAX__", String(LOG_BUFFER_SIZE_MAX));
   html.replace("__LOG_DOM_LIMIT__", String(cfg.logDomLimit));
   html.replace("__DALY_BLE_SELECTED__", cfg.dalyBleAddress[0] == '\0' ? String("No device selected") : htmlEscape(String(cfg.dalyBleAddress)));
+  html.replace("__BALANCER_PASSWORD__", htmlEscape(String(cfg.balancerPassword)));
   html.replace("__CUSTOM_CSS_TEXT__", htmlEscape(String(cfg.customCss)));
   return html;
 }
@@ -2244,6 +2428,11 @@ void sendHtmlWithInsertion(const String &html, const char *marker, const String 
 
 void updateBmsFromBleSnapshot()
 {
+  if (!cfg.enableBms)
+  {
+    bms.online = false;
+    return;
+  }
   const BmsBleSnapshot snapshot = getBmsBleSnapshot();
   if (snapshot.enabled && snapshot.cellsValid && snapshot.cellCount > 0)
   {
@@ -2257,10 +2446,25 @@ void updateBmsFromBleSnapshot()
     bms.cellCount = snapshot.cellCount;
     bms.batteryTempCount = 2;
     bms.tempSensorCount = 2;
+    bms.tempPCB = INT16_MIN;
     bms.tempSensors[0] = snapshot.temperaturesC[0];
     bms.tempSensors[1] = snapshot.temperaturesC[1];
     bms.batteryTemps[0] = snapshot.temperaturesC[0];
     bms.batteryTemps[1] = snapshot.temperaturesC[1];
+    int validTemperatureCount = 0;
+    int temperatureSum = 0;
+    int minimumTemperature = 1000;
+    int maximumTemperature = -1000;
+    for (uint8_t i = 0; i < 2; ++i)
+    {
+      if (snapshot.temperaturesC[i] == INT16_MIN)
+        continue;
+      const int temperature = snapshot.temperaturesC[i];
+      minimumTemperature = min(minimumTemperature, temperature);
+      maximumTemperature = max(maximumTemperature, temperature);
+      temperatureSum += temperature;
+      ++validTemperatureCount;
+    }
     float minCell = 1000.0f;
     float maxCell = 0.0f;
     float sumCell = 0.0f;
@@ -2278,9 +2482,9 @@ void updateBmsFromBleSnapshot()
     bms.maxCellV = roundTo3(maxCell);
     bms.avgCellV = maxCell > 0.0f ? roundTo3(sumCell / snapshot.cellCount) : 0.0f;
     bms.cellDeltaV = roundTo3(maxCell - bms.minCellV);
-    bms.minCellTemp = min(snapshot.temperaturesC[0], snapshot.temperaturesC[1]);
-    bms.maxCellTemp = max(snapshot.temperaturesC[0], snapshot.temperaturesC[1]);
-    bms.avgCellTemp = (snapshot.temperaturesC[0] + snapshot.temperaturesC[1]) / 2;
+    bms.minCellTemp = validTemperatureCount ? minimumTemperature : INT16_MIN;
+    bms.maxCellTemp = validTemperatureCount ? maximumTemperature : INT16_MIN;
+    bms.avgCellTemp = validTemperatureCount ? temperatureSum / validTemperatureCount : INT16_MIN;
     bms.errorCount = bms.online ? 0 : 1;
     bms.activeSlaveId = 0;
     bms.rawCount = 0;
@@ -2306,6 +2510,11 @@ void handleDashboard()
 
 void handleBms()
 {
+  if (!cfg.enableBms)
+  {
+    server.send(404, "text/plain", "BMS is disabled");
+    return;
+  }
   String html = FPSTR(INDEX_HTML);
   html.replace("__UI_THEME_BASE_VARS__", String(FPSTR(UI_THEME_BASE_VARS)));
   html.replace("__UI_SHARED_CSS__", String(FPSTR(UI_SHARED_CSS)));
@@ -2315,11 +2524,125 @@ void handleBms()
   html.replace("__UI_SHARED_JS__", String(FPSTR(UI_SHARED_JS)));
   html.replace("__TOP_ACTION__", buildTopNavHtml("bms"));
   html.replace("__BUILD_BADGE__", buildBadgeHtml());
+  String controls;
+  if (strcmp(cfg.bmsModel, "jkong") == 0 || strcmp(cfg.bmsModel, "daly") == 0)
+  {
+    controls = "<details class='card tech bms-control-spoiler'><summary>BMS controls</summary><div class='control-actions'>";
+    const char *items[] = {"charge", "discharge", "balance"};
+    const char *labels[] = {"Charge", "Discharge", "BMS balancing"};
+    const uint8_t count = strcmp(cfg.bmsModel, "jkong") == 0 ? 3 : 2;
+    for (uint8_t i = 0; i < count; ++i)
+    {
+      controls += String("<button class='btn secondary' type='button' data-bms-control='") + items[i] + "' data-enabled='1'>Enable " + labels[i] + "</button>";
+      controls += String("<button class='btn secondary' type='button' data-bms-control='") + items[i] + "' data-enabled='0'>Disable " + labels[i] + "</button>";
+    }
+    controls += "</div>";
+    if (strcmp(cfg.bmsModel, "jkong") == 0 && strcmp(cfg.bmsTransport, "bluetooth") == 0)
+    {
+      controls += "<section class='settings-form' style='margin-top:16px'><h3>Supported JK settings</h3><div id='jkSettingsFields' class='jk-settings-grid'></div><div class='muted' id='jkSettingsMessage' style='margin-top:10px'>Waiting for JK model capabilities and settings.</div></section>";
+    }
+    controls += "<div class='muted' id='controlMessage' style='margin-top:10px'>Commands are sent to the selected BMS. Check its reported state after each change.</div></details>";
+  }
   String technical = "<details class='card tech'><summary>Technical diagnostics</summary>";
+  technical.reserve(3072);
   technical += String("<div class='card'><h3>BMS state and flags</h3><div>CPU temperature: ") + String(temperatureRead(), 1) + " C | Active ID: " + String(bms.activeSlaveId) + " | Last tried: " + String(bms.lastTriedSlaveId) + "</div><div>Operating: " + operatingStateText() + " | Health: " + healthText() + " | Errors: " + String(bms.errorCount) + "</div><div>Status: " + formatHex16(bms.status) + " (" + statusFlagsText() + ") | Warning: " + formatHex16(bms.warning) + " (" + warningFlagsText() + ") | Protect: " + formatHex16(bms.protect) + " (" + protectFlagsText() + ")</div><div>Cycles: " + String(bms.cycles) + " | Cells: " + String(bms.cellCount) + " | Temp sensors: " + String(bms.tempSensorCount) + " | Raw temperatures: " + formatIntArray(bms.tempSensors, bms.tempSensorCount) + "</div></div>";
   technical += String("<div class='card'><h3>Polling and CRC</h3><div>Polls: ") + String(dbg.pollCount) + " | Success: " + String(dbg.successCount) + " | Fail: " + String(dbg.failCount) + " | Last error: " + failReasonText(dbg.lastFailReason) + "</div><div>Last poll: " + String(dbg.lastPollDurationMs) + " ms | Last frame length: " + String(dbg.lastFrameLen) + " | CRC received: " + formatHex16(bms.crcReceived) + " | calculated: " + formatHex16(bms.crcCalculated) + "</div></div>";
   technical += buildDiagRawRegistersHtml() + buildDiagLastBmsFrameHtml() + "</details>";
+  technical += controls;
   sendHtmlWithInsertion(html, "__BMS_TECHNICAL__", technical);
+}
+
+void handleBmsControl()
+{
+  if (!cfg.enableBms)
+  {
+    server.send(503, "application/json", "{\"ok\":false,\"error\":\"BMS is disabled.\"}");
+    return;
+  }
+  if (server.method() != HTTP_POST || !server.hasArg("control") || !server.hasArg("enabled"))
+  {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"control and enabled are required\"}");
+    return;
+  }
+  const String control = server.arg("control");
+  const bool enabled = server.arg("enabled") == "1";
+  if (strcmp(cfg.bmsModel, "jkong") != 0 && strcmp(cfg.bmsModel, "daly") != 0)
+  {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"selected BMS does not support remote controls\"}");
+    return;
+  }
+  const bool jk = strcmp(cfg.bmsModel, "jkong") == 0;
+  uint8_t command = 0;
+  if (control == "charge") command = jk ? 0x1D : 0xDA;
+  else if (control == "discharge") command = jk ? 0x1E : 0xD9;
+  else if (control == "balance" && jk) command = 0x1F;
+  else
+  {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"control is not supported by selected BMS\"}");
+    return;
+  }
+
+  bool sent = false;
+  if (strcmp(cfg.bmsTransport, "bluetooth") == 0)
+    sent = queueBmsBleControl(command, enabled);
+  else if (jk)
+  {
+    const uint16_t byteOffset = control == "charge" ? 112 : control == "discharge" ? 116 : 120;
+    sent = writeJkModbusU32(cfg.jkBmsAddress, (uint16_t)(0x1000 + byteOffset / 2), enabled ? 1 : 0);
+  }
+  else
+    sent = sendDalyControl(command, enabled);
+
+  DynamicJsonDocument response(192);
+  response["ok"] = sent;
+  response["control"] = control;
+  response["enabled"] = enabled;
+  response["message"] = sent ? "Command sent. Confirm the resulting state on the BMS." : "BMS is disconnected or did not accept the command.";
+  String json;
+  serializeJson(response, json);
+  server.send(sent ? 200 : 409, "application/json", json);
+}
+
+void handleJkBalancerSettings()
+{
+  if (!cfg.enableBms || strcmp(cfg.bmsModel, "jkong") != 0 || strcmp(cfg.bmsTransport, "bluetooth") != 0)
+  {
+    server.send(503, "application/json", "{\"ok\":false,\"error\":\"JK Bluetooth settings are unavailable for the selected BMS.\"}");
+    return;
+  }
+  if (server.method() != HTTP_POST || !server.hasArg("command") || !server.hasArg("value"))
+  {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"A setting command and value are required.\"}");
+    return;
+  }
+  const int commandValue = server.arg("command").toInt();
+  if (commandValue < 0 || commandValue > 255)
+  {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Invalid JK setting command.\"}");
+    return;
+  }
+  const uint8_t command = (uint8_t)commandValue;
+  const JkSettingDescriptor *descriptor = findJkSettingDescriptor(command);
+  const BmsBleSnapshot snapshot = getBmsBleSnapshot();
+  const String valueText = server.arg("value");
+  char *parseEnd = nullptr;
+  const float value = strtof(valueText.c_str(), &parseEnd);
+  if (!descriptor || !jkCommandSupported(snapshot, command) || parseEnd == valueText.c_str() || !parseEnd || *parseEnd != '\0' ||
+      !isfinite(value) || value < descriptor->minimum || value > descriptor->maximum)
+  {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"That setting is unavailable or its value is out of range.\"}");
+    return;
+  }
+  const int32_t rawValue = (int32_t)lroundf(value * descriptor->rawPerUnit);
+  const bool queued = queueJkSetting(command, rawValue);
+  if (queued)
+    debugPrintf("[BMS] JK setting requested: command=0x%02X value=%ld", command, (long)rawValue);
+  DynamicJsonDocument response(192);
+  response["ok"] = queued;
+  response["message"] = queued ? "Setting queued. Waiting for JK read-back." : "JK has not reported settings, is disconnected, or another write is pending.";
+  String json;
+  serializeJson(response, json);
+  server.send(queued ? 202 : 409, "application/json", json);
 }
 
 void handleRoot()
@@ -2351,13 +2674,25 @@ void handleSave()
     return;
   }
 
+  const String newAuthUsername = server.arg("auth_username");
   const String newAuthPassword = server.arg("auth_password");
   const String confirmAuthPassword = server.arg("auth_password_confirm");
   const bool clearAuthPassword = server.hasArg("clear_auth_password");
   const bool requireLocalPassword = !clearAuthPassword && server.hasArg("require_local_password");
+  const String balancerPassword = server.arg("balancer_password");
+  if (server.hasArg("balancer_password") && (balancerPassword.length() == 0 || balancerPassword.length() > 16))
+  {
+    server.send(400, "text/plain", "DALY parameter password must contain 1 to 16 characters.");
+    return;
+  }
   if (!clearAuthPassword && newAuthPassword.length() > 0 && (newAuthPassword.length() < 8 || newAuthPassword.length() > 64))
   {
     server.send(400, "text/plain", "Password must be 8 to 64 characters.");
+    return;
+  }
+  if (newAuthUsername.length() > 32)
+  {
+    server.send(400, "text/plain", "Username must contain 1 to 32 characters.");
     return;
   }
   if (!clearAuthPassword && newAuthPassword.length() > 0 && newAuthPassword != confirmAuthPassword)
@@ -2381,9 +2716,15 @@ void handleSave()
     cfg.authPassword[0] = '\0';
   else if (newAuthPassword.length() > 0)
     copyStringField(cfg.authPassword, newAuthPassword);
+  if (newAuthUsername.length() > 0)
+    copyStringField(cfg.authUsername, newAuthUsername);
   cfg.requireLocalPassword = requireLocalPassword;
+  cfg.dashboardAlwaysPublic = server.hasArg("dashboard_always_public");
+  cfg.enableBms = server.hasArg("enable_bms");
   cfg.enableDeyeCan = server.hasArg("enable_deye_can");
   cfg.enableDalyBalancerBt = server.hasArg("enable_daly_ble");
+  if (server.hasArg("balancer_password"))
+    copyStringField(cfg.balancerPassword, balancerPassword);
   String bmsModel = server.arg("bms_model");
   if (bmsModel == "jkong" || bmsModel == "daly")
     copyStringField(cfg.bmsModel, bmsModel);
@@ -2409,6 +2750,22 @@ void handleSave()
   trimDebugLogState();
   saveConfig();
   configureBleMonitors();
+  if (!cfg.enableBms)
+  {
+    BMS_SERIAL.end();
+    pinMode(cfg.bmsDePin, OUTPUT);
+    digitalWrite(cfg.bmsDePin, LOW);
+    bms = BmsSnapshot{};
+  }
+  if (!cfg.enableDeyeCan)
+  {
+    if (dbg.canStarted)
+      twai_stop();
+    if (dbg.canDriverInstalled)
+      twai_driver_uninstall();
+    dbg.canStarted = false;
+    dbg.canDriverInstalled = false;
+  }
   debugPrintf("[CFG] saved ssid='%s' can=%d bms=%u range=%u..%u",
               cfg.wifiSsid,
               cfg.enableDeyeCan ? 1 : 0,
@@ -2428,6 +2785,11 @@ void handleSave()
 
 void handleDalyBleScanStart()
 {
+  if (!cfg.enableBms && !cfg.enableDalyBalancerBt)
+  {
+    server.send(503, "application/json", "{\"error\":\"BMS and balancer are disabled\"}");
+    return;
+  }
   if (server.method() != HTTP_POST)
   {
     server.send(405, "application/json", "{\"error\":\"POST only\"}");
@@ -2445,6 +2807,11 @@ void handleDalyBleScanStart()
 
 void handleDalyBleScanStatus()
 {
+  if (!cfg.enableBms && !cfg.enableDalyBalancerBt)
+  {
+    server.send(503, "application/json", "{\"running\":false,\"devices\":[],\"error\":\"BMS and balancer are disabled\"}");
+    return;
+  }
   DynamicJsonDocument doc(3072);
   doc["running"] = isDalyBleScanRunning();
   doc["selected"] = cfg.dalyBleAddress;
@@ -2475,6 +2842,11 @@ void handleDalyBleScanStatus()
 
 void handleDalyBleSelect()
 {
+  if (!cfg.enableDalyBalancerBt)
+  {
+    server.send(503, "application/json", "{\"error\":\"Balancer is disabled\"}");
+    return;
+  }
   if (server.method() != HTTP_POST)
   {
     server.send(405, "application/json", "{\"error\":\"POST only\"}");
@@ -2526,6 +2898,11 @@ void handleDalyBleSelect()
 
 void handleBmsBleSelect()
 {
+  if (!cfg.enableBms)
+  {
+    server.send(503, "application/json", "{\"error\":\"BMS is disabled\"}");
+    return;
+  }
   if (server.method() != HTTP_POST)
   {
     server.send(405, "application/json", "{\"error\":\"POST only\"}");
@@ -2573,6 +2950,11 @@ void handleBmsBleSelect()
 
 void handleBalancer()
 {
+  if (!cfg.enableDalyBalancerBt)
+  {
+    server.send(404, "text/plain", "Balancer is disabled");
+    return;
+  }
   String html = FPSTR(BALANCER_HTML);
   html.replace("__UI_THEME_BASE_VARS__", String(FPSTR(UI_THEME_BASE_VARS)));
   html.replace("__UI_SHARED_CSS__", String(FPSTR(UI_SHARED_CSS)));
@@ -2586,6 +2968,11 @@ void handleBalancer()
 
 void handleInverter()
 {
+  if (!cfg.enableDeyeCan)
+  {
+    server.send(404, "text/plain", "Inverter is disabled");
+    return;
+  }
   String html = FPSTR(INVERTER_HTML);
   html.replace("__UI_THEME_BASE_VARS__", String(FPSTR(UI_THEME_BASE_VARS)));
   html.replace("__UI_SHARED_CSS__", String(FPSTR(UI_SHARED_CSS)));
@@ -2598,7 +2985,39 @@ void handleInverter()
 
 void handleDalyBleData()
 {
+  if (!cfg.enableDalyBalancerBt)
+  {
+    server.send(503, "application/json", "{\"enabled\":false,\"error\":\"Balancer is disabled\"}");
+    return;
+  }
   const DalyBleSnapshot snapshot = getDalyBleSnapshot();
+  if (snapshot.settingsWriteEvent != balancerWriteAuditEvent)
+  {
+    balancerWriteAuditEvent = snapshot.settingsWriteEvent;
+    debugPrintf("[BAL] BLE write accepted=%u", snapshot.settingsWriteAccepted ? 1 : 0);
+  }
+  if (balancerWriteAuditPending && snapshot.settingsValid && snapshot.settingsUpdateMs > balancerWriteAuditQueuedMs)
+  {
+    if (snapshot.balanceStartMillivolts == balancerWriteAuditStartMv && snapshot.balanceDeltaMillivolts == balancerWriteAuditDeltaMv)
+    {
+      balancerWriteAuditState = 2;
+      debugPrintf("[BAL] Settings read-back confirmed: start=%u mV delta=%u mV", balancerWriteAuditStartMv, balancerWriteAuditDeltaMv);
+    }
+    else
+    {
+      balancerWriteAuditState = 3;
+      debugPrintf("[BAL] Read-back mismatch: requested start=%u mV delta=%u mV; device reports start=%u mV delta=%u mV",
+                  balancerWriteAuditStartMv, balancerWriteAuditDeltaMv,
+                  snapshot.balanceStartMillivolts, snapshot.balanceDeltaMillivolts);
+    }
+    balancerWriteAuditPending = false;
+  }
+  else if (balancerWriteAuditPending && millis() - balancerWriteAuditQueuedMs > 15000UL)
+  {
+    balancerWriteAuditState = 4;
+    debugPrintf("[BAL] Settings write not confirmed by read-back");
+    balancerWriteAuditPending = false;
+  }
   DynamicJsonDocument doc(1536);
   doc["enabled"] = snapshot.enabled;
   doc["connected"] = snapshot.connected;
@@ -2612,6 +3031,11 @@ void handleDalyBleData()
   doc["cell_age_ms"] = snapshot.cellsValid ? (uint32_t)(millis() - snapshot.cellUpdateMs) : 0;
   doc["balance_raw_valid"] = snapshot.balanceRawValid;
   doc["balance_age_ms"] = snapshot.balanceRawValid ? (uint32_t)(millis() - snapshot.balanceUpdateMs) : 0;
+  doc["settings_valid"] = snapshot.settingsValid;
+  doc["balance_start_mv"] = snapshot.balanceStartMillivolts;
+  doc["balance_delta_mv"] = snapshot.balanceDeltaMillivolts;
+  doc["settings_age_ms"] = snapshot.settingsValid ? (uint32_t)(millis() - snapshot.settingsUpdateMs) : 0;
+  doc["write_status"] = balancerWriteAuditState == 1 ? "pending" : balancerWriteAuditState == 2 ? "confirmed" : balancerWriteAuditState == 3 ? "mismatch" : balancerWriteAuditState == 4 ? "timeout" : "idle";
 
   JsonArray cells = doc.createNestedArray("cells_mv");
   uint16_t minCell = 0;
@@ -2645,6 +3069,11 @@ void handleDalyBleData()
   json.reserve(measureJson(doc) + 1);
   serializeJson(doc, json);
   server.send(200, "application/json", json);
+}
+
+void handleDalyBalancerSettings()
+{
+  server.send(503, "application/json", "{\"ok\":false,\"error\":\"Balancer settings editing is temporarily disabled.\"}");
 }
 
 void handleReset()
@@ -2768,7 +3197,12 @@ bool requestIsAuthorized()
   const bool requiresPassword = !requestIsLocal() || cfg.requireLocalPassword;
   if (!requiresPassword)
     return true;
-  return cfg.authPassword[0] != '\0' && server.authenticate("admin", cfg.authPassword);
+  return cfg.authPassword[0] != '\0' && server.authenticate(cfg.authUsername, cfg.authPassword);
+}
+
+bool dashboardMayBePublic()
+{
+  return cfg.dashboardAlwaysPublic && WiFi.status() == WL_CONNECTED && cfg.wifiSsid[0] != '\0';
 }
 
 bool requireRequestAuthorization()
@@ -2810,10 +3244,15 @@ void startPortal()
   }
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK);
-  WiFi.softAP(AP_SSID);
+  const bool apStarted = WiFi.softAP(AP_SSID, nullptr, 1, false, 4);
+  if (!apStarted)
+  {
+    debugPrintf("[AP] start failed mode=%d status=%d", (int)WiFi.getMode(), (int)WiFi.status());
+    return;
+  }
   dnsServer.start(53, "*", AP_IP);
   portalActive = true;
-  debugPrintf("[AP] started ssid=%s ip=%s", AP_SSID, AP_IP.toString().c_str());
+  debugPrintf("[AP] started ssid=%s ip=%s channel=1", AP_SSID, AP_IP.toString().c_str());
 }
 
 void stopPortal()
@@ -2848,9 +3287,12 @@ String buildTopNavHtml(const char *activePage)
     }
   };
   addItem("Dashboard", "/", "dashboard");
-  addItem("BMS", "/bms", "bms");
-  addItem("Balancer", "/balancer", "balancer");
-  addItem("Inverter", "/inverter", "inverter");
+  if (cfg.enableBms)
+    addItem("BMS", "/bms", "bms");
+  if (cfg.enableDalyBalancerBt)
+    addItem("Balancer", "/balancer", "balancer");
+  if (cfg.enableDeyeCan)
+    addItem("Inverter", "/inverter", "inverter");
   addItem("Settings", "/setup", "setup");
   addItem("Logs", "/logs", "logs");
   addItem("JSON", "/json", "json");
@@ -3081,21 +3523,39 @@ void fillTelemetryJson(JsonObject root)
   pack["soh_pct"] = bms.soh;
 
   JsonObject temperatures = root.createNestedObject("temperatures");
-  temperatures["pcb_c"] = bms.tempPCB;
-  temperatures["temp_avg_c"] = bms.avgCellTemp;
-  temperatures["cell_min_c"] = bms.minCellTemp;
-  temperatures["cell_max_c"] = bms.maxCellTemp;
+  if (bms.tempPCB == INT16_MIN)
+    temperatures["pcb_c"] = nullptr;
+  else
+    temperatures["pcb_c"] = bms.tempPCB;
+  if (bms.avgCellTemp == INT16_MIN)
+    temperatures["temp_avg_c"] = nullptr;
+  else
+    temperatures["temp_avg_c"] = bms.avgCellTemp;
+  if (bms.minCellTemp == INT16_MIN)
+    temperatures["cell_min_c"] = nullptr;
+  else
+    temperatures["cell_min_c"] = bms.minCellTemp;
+  if (bms.maxCellTemp == INT16_MIN)
+    temperatures["cell_max_c"] = nullptr;
+  else
+    temperatures["cell_max_c"] = bms.maxCellTemp;
   temperatures["raw_count"] = bms.tempSensorCount;
   JsonArray tempSensors = temperatures.createNestedArray("raw_c");
   for (uint8_t i = 0; i < bms.tempSensorCount; i++)
   {
-    tempSensors.add(bms.tempSensors[i]);
+    if (bms.tempSensors[i] == INT16_MIN)
+      tempSensors.add(nullptr);
+    else
+      tempSensors.add(bms.tempSensors[i]);
   }
   temperatures["sensor_count"] = bms.batteryTempCount;
   JsonArray batteryTemps = temperatures.createNestedArray("cell_sensors_c");
   for (uint8_t i = 0; i < bms.batteryTempCount; i++)
   {
-    batteryTemps.add(bms.batteryTemps[i]);
+    if (bms.batteryTemps[i] == INT16_MIN)
+      batteryTemps.add(nullptr);
+    else
+      batteryTemps.add(bms.batteryTemps[i]);
   }
 
   JsonObject limits = root.createNestedObject("limits");
@@ -3131,8 +3591,55 @@ void fillTelemetryJson(JsonObject root)
   JsonObject bmsSection = root.createNestedObject("bms");
   bmsSection["model"] = cfg.bmsModel;
   bmsSection["transport"] = cfg.bmsTransport;
+  bmsSection["enabled"] = cfg.enableBms;
   bmsSection["online"] = bms.online;
-  bmsSection["connected"] = bms.online;
+  const BmsBleSnapshot bmsBle = getBmsBleSnapshot();
+  const bool bmsBleTransport = configuredBmsBleModel() != BMS_BLE_MODEL_NONE;
+  bmsSection["connected"] = bmsBleTransport ? bmsBle.connected : bms.online;
+  bmsSection["ble_state"] = bmsBleTransport ? bmsBle.state : "not used";
+  bmsSection["ble_address"] = bmsBleTransport && isValidBleAddress(cfg.bmsBleAddress) ? cfg.bmsBleAddress : "";
+  bmsSection["ble_response_count"] = bmsBle.responseCount;
+  bmsSection["ble_notification_count"] = bmsBle.notificationCount;
+  bmsSection["ble_notification_bytes"] = bmsBle.notificationBytes;
+  bmsSection["ble_frame_count"] = bmsBle.frameCount;
+  bmsSection["ble_checksum_fail_count"] = bmsBle.checksumFailCount;
+  bmsSection["ble_notify_cccd_found"] = bmsBle.notifyCccdFound;
+  bmsSection["ble_notify_subscribed"] = bmsBle.notifySubscribed;
+  bmsSection["ble_write_supported"] = bmsBle.writeSupported;
+  bmsSection["ble_write_no_response_supported"] = bmsBle.writeNoResponseSupported;
+  bmsSection["ble_request_count"] = bmsBle.requestCount;
+  bmsSection["ble_last_request_command"] = bmsBle.lastRequestCommand;
+  bmsSection["ble_last_request_ok"] = bmsBle.lastRequestOk;
+  bmsSection["settings_valid"] = bmsBle.settingsValid;
+  bmsSection["balance_trigger_mv"] = bmsBle.settingsValid ? bmsBle.balanceTriggerMillivolts : 0;
+  bmsSection["balance_start_mv"] = bmsBle.settingsValid ? bmsBle.balanceStartMillivolts : 0;
+  bmsSection["settings_age_ms"] = bmsBle.settingsValid ? (uint32_t)(millis() - bmsBle.settingsUpdateMs) : 0;
+  bmsSection["settings_write_status"] = bmsBle.settingsWriteStatus;
+  bmsSection["settings_write_command"] = bmsBle.settingsWriteCommand;
+  bmsSection["device_info_valid"] = bmsBle.deviceInfoValid;
+  bmsSection["device_id"] = bmsBle.deviceInfoValid ? bmsBle.deviceId : "";
+  JsonArray supportedCommands = bmsSection.createNestedArray("supported_commands");
+  if (bmsBle.deviceInfoValid)
+    for (uint16_t command = 0; command < 256; ++command)
+      if (jkCommandSupported(bmsBle, (uint8_t)command))
+        supportedCommands.add(command);
+  JsonArray settingsValues = bmsSection.createNestedArray("settings_values_raw");
+  for (uint8_t command = 0; command <= 34; ++command)
+    settingsValues.add(bmsBle.settingsValid ? bmsBle.settingsRaw[command] : 0);
+  JsonArray settingDefinitions = bmsSection.createNestedArray("settings_definitions");
+  if (bmsBle.settingsValid && bmsBle.deviceInfoValid)
+    for (const JkSettingDescriptor &descriptor : JK_SETTING_DESCRIPTORS)
+      if (jkCommandSupported(bmsBle, descriptor.command))
+      {
+        JsonObject setting = settingDefinitions.createNestedObject();
+        setting["command"] = descriptor.command;
+        setting["label"] = descriptor.label;
+        setting["unit"] = descriptor.unit;
+        setting["raw_per_unit"] = descriptor.rawPerUnit;
+        setting["minimum"] = descriptor.minimum;
+        setting["maximum"] = descriptor.maximum;
+        setting["step"] = descriptor.step;
+      }
   bmsSection["last_update_ms"] = bms.lastUpdateMs;
   bmsSection["status"] = root["status"];
   bmsSection["pack"] = root["pack"];
@@ -3173,10 +3680,23 @@ void fillTelemetryJson(JsonObject root)
   balancer["response_count"] = bal.responseCount;
   balancer["balance_raw_valid"] = bal.balanceRawValid;
   balancer["balance_age_ms"] = bal.balanceRawValid ? (uint32_t)(millis() - bal.balanceUpdateMs) : 0;
+  balancer["settings_valid"] = bal.settingsValid;
+  balancer["balance_start_mv"] = bal.balanceStartMillivolts;
+  balancer["balance_delta_mv"] = bal.balanceDeltaMillivolts;
+  balancer["settings_age_ms"] = bal.settingsValid ? (uint32_t)(millis() - bal.settingsUpdateMs) : 0;
+  balancer["write_status"] = balancerWriteAuditState == 1 ? "pending" : balancerWriteAuditState == 2 ? "confirmed" : balancerWriteAuditState == 3 ? "mismatch" : balancerWriteAuditState == 4 ? "timeout" : "idle";
   char balRaw[24] = "";
   if (bal.balanceRawValid)
     snprintf(balRaw, sizeof(balRaw), "%02X %02X %02X %02X %02X %02X %02X %02X", bal.balanceRaw[0], bal.balanceRaw[1], bal.balanceRaw[2], bal.balanceRaw[3], bal.balanceRaw[4], bal.balanceRaw[5], bal.balanceRaw[6], bal.balanceRaw[7]);
   balancer["balance_raw_hex"] = balRaw;
+
+  JsonObject inverter = root.createNestedObject("inverter");
+  inverter["model"] = cfg.inverterModel;
+  inverter["enabled"] = cfg.enableDeyeCan;
+  inverter["transport"] = "can";
+  inverter["connected"] = cfg.enableDeyeCan && dbg.canStarted;
+  inverter["tx_count"] = cfg.enableDeyeCan ? dbg.canTxCount : 0;
+  inverter["tx_fail_count"] = cfg.enableDeyeCan ? dbg.canTxFail : 0;
 }
 
 void handleJson()
@@ -3189,6 +3709,43 @@ void handleJson()
   {
     server.send(500, "application/json", "{\"error\":\"JSON document capacity exceeded\"}");
     return;
+  }
+
+  String json;
+  json.reserve(measureJson(doc) + 1);
+  serializeJson(doc, json);
+  server.send(200, "application/json", json);
+}
+
+void handleDashboardData()
+{
+  DynamicJsonDocument doc(2048);
+  JsonObject root = doc.to<JsonObject>();
+  JsonObject bmsObject = root.createNestedObject("bms");
+  JsonObject status = bmsObject.createNestedObject("status");
+  status["online"] = cfg.enableBms && bms.online;
+  JsonObject pack = bmsObject.createNestedObject("pack");
+  pack["voltage_v"] = serialized(formatJsonFloat(cfg.enableBms ? bms.packV : 0.0f));
+  pack["current_a"] = serialized(formatJsonFloat(cfg.enableBms ? bms.current : 0.0f));
+  pack["soc_pct"] = cfg.enableBms ? bms.soc : 0;
+  pack["soh_pct"] = cfg.enableBms ? bms.soh : 0;
+  JsonObject cells = bmsObject.createNestedObject("cells");
+  const uint8_t bmsCellCount = cfg.enableBms && bms.online ? (uint8_t)min((uint16_t)32, bms.cellCount) : 0;
+  cells["count"] = bmsCellCount;
+  JsonArray voltages = cells.createNestedArray("voltages_v");
+  for (uint8_t i = 0; i < bmsCellCount; ++i)
+    voltages.add(serialized(formatJsonFloat(bms.cellVolts[i])));
+
+  const DalyBleSnapshot snapshot = getDalyBleSnapshot();
+  JsonObject balancer = root.createNestedObject("balancer");
+  const bool balancerEnabled = cfg.enableDalyBalancerBt && snapshot.enabled;
+  balancer["enabled"] = balancerEnabled;
+  balancer["cells_valid"] = balancerEnabled && snapshot.cellsValid;
+  JsonArray balancerCells = balancer.createNestedArray("cells_mv");
+  if (balancerEnabled && snapshot.cellsValid)
+  {
+    for (uint8_t i = 0; i < snapshot.cellCount; ++i)
+      balancerCells.add(snapshot.cellMillivolts[i]);
   }
 
   String json;
@@ -3261,22 +3818,21 @@ void setup()
   setDefaultConfig();
   loadConfig();
   sanitizeConfig();
-  debugPrintf("[CFG] loaded=%d ssid='%s' can=%d pins BMS[%u,%u,%u] CAN[%u,%u]",
-              configLoaded ? 1 : 0,
-              cfg.wifiSsid,
-              cfg.enableDeyeCan ? 1 : 0,
-              cfg.bmsDePin,
-              cfg.bmsRxPin,
-              cfg.bmsTxPin,
-              cfg.canRxPin,
-              cfg.canTxPin);
+  debugPrintf("[CFG] loaded=%d ssid='%s'", configLoaded ? 1 : 0, cfg.wifiSsid);
   debugPrintf("[BOOT] starting");
-  debugPrintf("[BOOT] BMS RX=%u TX=%u DE=%u CAN RX=%u TX=%u", cfg.bmsRxPin, cfg.bmsTxPin, cfg.bmsDePin, cfg.canRxPin, cfg.canTxPin);
-  Serial2.begin(configuredBmsBaudRate(), SERIAL_8N1, cfg.bmsRxPin, cfg.bmsTxPin);
-  initDalyBleScan();
+  if (cfg.enableBms)
+  {
+    debugPrintf("[BOOT] BMS RX=%u TX=%u DE=%u", cfg.bmsRxPin, cfg.bmsTxPin, cfg.bmsDePin);
+    BMS_SERIAL.begin(configuredBmsBaudRate(), SERIAL_8N1, cfg.bmsRxPin, cfg.bmsTxPin);
+  }
+  if (cfg.enableDalyBalancerBt || configuredBmsBleModel() != BMS_BLE_MODEL_NONE)
+    initDalyBleScan();
   configureBleMonitors();
-  pinMode(cfg.bmsDePin, OUTPUT);
-  digitalWrite(cfg.bmsDePin, LOW);
+  if (cfg.enableBms)
+  {
+    pinMode(cfg.bmsDePin, OUTPUT);
+    digitalWrite(cfg.bmsDePin, LOW);
+  }
 
   if (cfg.enableDeyeCan)
   {
@@ -3301,9 +3857,12 @@ void setup()
 
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
+  // Keep the local setup access point available while attempting to join
+  // the configured Wi-Fi network. This is especially useful on compact C3
+  // boards where USB serial diagnostics may not be connected.
+  startPortal();
   if (cfg.wifiSsid[0] != '\0')
   {
-    WiFi.mode(WIFI_STA);
     if (cfg.wifiHidden)
     {
       WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
@@ -3323,16 +3882,21 @@ void setup()
     if (WiFi.status() != WL_CONNECTED)
     {
       debugPrintf("[WIFI] connect timeout, enabling AP fallback");
-      startPortal();
     }
   }
   else
   {
     debugPrintf("[WIFI] no saved SSID, starting AP");
-    startPortal();
   }
 
-  onAuthenticated("/", handleRoot);
+  server.on("/", []() {
+    if (dashboardMayBePublic() || requireRequestAuthorization())
+      handleRoot();
+  });
+  server.on("/dashboard/data", []() {
+    if (dashboardMayBePublic() || requireRequestAuthorization())
+      handleDashboardData();
+  });
   onAuthenticated("/bms", handleBms);
   onAuthenticated("/setup", handleSetup);
   onAuthenticated("/save", HTTP_POST, handleSave);
@@ -3340,7 +3904,10 @@ void setup()
   onAuthenticated("/daly/scan-status", handleDalyBleScanStatus);
   onAuthenticated("/daly/select", HTTP_POST, handleDalyBleSelect);
   onAuthenticated("/bms/ble/select", HTTP_POST, handleBmsBleSelect);
+  onAuthenticated("/bms/control", HTTP_POST, handleBmsControl);
+  onAuthenticated("/bms/settings", HTTP_POST, handleJkBalancerSettings);
   onAuthenticated("/daly/data", handleDalyBleData);
+  onAuthenticated("/daly/settings", HTTP_POST, handleDalyBalancerSettings);
   onAuthenticated("/balancer", handleBalancer);
   onAuthenticated("/inverter", handleInverter);
   onAuthenticated("/reboot", HTTP_POST, handleReboot);
@@ -3378,6 +3945,7 @@ void loop()
 {
   static unsigned long lastPoll = 0;
   static unsigned long lastLog = 0;
+  static unsigned long lastWifiLog = 0;
   static uint8_t scanId = cfg.preferredBmsId;
 
   if (rebootPending && millis() >= rebootAtMs)
@@ -3390,15 +3958,12 @@ void loop()
     dnsServer.processNextRequest();
   }
 
-  if (portalActive && WiFi.status() == WL_CONNECTED && cfg.wifiSsid[0] != '\0')
-  {
-    stopPortal();
-  }
-
-  if (strcmp(cfg.bmsModel, "vision_modbus") != 0 && strcmp(cfg.bmsTransport, "bluetooth") == 0)
+  if (cfg.enableBms && strcmp(cfg.bmsModel, "vision_modbus") != 0 && strcmp(cfg.bmsTransport, "bluetooth") == 0)
     updateBmsFromBleSnapshot();
+  else if (!cfg.enableBms)
+    bms.online = false;
 
-  if (millis() - lastPoll >= 3000)
+  if (cfg.enableBms && millis() - lastPoll >= 3000)
   {
     if (strcmp(cfg.bmsModel, "vision_modbus") == 0)
     {
@@ -3427,21 +3992,39 @@ void loop()
   {
     lastLog = millis();
     refreshCanStatus();
-    debugPrintf("[STAT] bms=%s active=%u tried=%u err=%d polls=%lu ok=%lu fail=%lu last_fail=%s can=%s tx=%lu/%lu",
-                bms.online ? "ONLINE" : "OFFLINE",
-                bms.activeSlaveId,
-                bms.lastTriedSlaveId,
-                bms.errorCount,
-                dbg.pollCount,
-                dbg.successCount,
-                dbg.failCount,
-                failReasonText(dbg.lastFailReason).c_str(),
-                (cfg.enableDeyeCan ? (dbg.canStarted ? "started" : "init-failed") : "disabled"),
-                dbg.canTxCount,
-                dbg.canTxFail);
+    if (cfg.enableBms && cfg.enableDeyeCan)
+      debugPrintf("[STAT] bms=%s active=%u tried=%u err=%d polls=%lu ok=%lu fail=%lu last_fail=%s can=%s tx=%lu/%lu",
+                  bms.online ? "ONLINE" : "OFFLINE", bms.activeSlaveId, bms.lastTriedSlaveId, bms.errorCount,
+                  dbg.pollCount, dbg.successCount, dbg.failCount, failReasonText(dbg.lastFailReason).c_str(),
+                  dbg.canStarted ? "started" : "init-failed", dbg.canTxCount, dbg.canTxFail);
+    else if (cfg.enableBms)
+      debugPrintf("[STAT] bms=%s active=%u tried=%u err=%d polls=%lu ok=%lu fail=%lu last_fail=%s",
+                  bms.online ? "ONLINE" : "OFFLINE", bms.activeSlaveId, bms.lastTriedSlaveId, bms.errorCount,
+                  dbg.pollCount, dbg.successCount, dbg.failCount, failReasonText(dbg.lastFailReason).c_str());
+    else if (cfg.enableDeyeCan)
+      debugPrintf("[STAT] inverter CAN=%s tx=%lu fail=%lu", dbg.canStarted ? "started" : "init-failed", dbg.canTxCount, dbg.canTxFail);
   }
 
-  if (cfg.enableDeyeCan && bms.online)
+  if (millis() - lastWifiLog >= 5000)
+  {
+    lastWifiLog = millis();
+    debugPrintf("[WIFI] mode=%d sta=%d ap=%d ap_ip=%s clients=%u",
+                (int)WiFi.getMode(), (int)WiFi.status(), portalActive ? 1 : 0,
+                WiFi.softAPIP().toString().c_str(), WiFi.softAPgetStationNum());
+    if (configuredBmsBleModel() != BMS_BLE_MODEL_NONE)
+    {
+      const BmsBleSnapshot snapshot = getBmsBleSnapshot();
+      debugPrintf("[BMS] BLE state=%s link=%d cccd=%d notify=%d write=%d/%d req=%lu last=0x%02X/%d notifications=%lu bytes=%lu frames=%lu crc_fail=%lu",
+                  snapshot.state, snapshot.connected ? 1 : 0, snapshot.notifyCccdFound ? 1 : 0,
+                  snapshot.notifySubscribed ? 1 : 0, snapshot.writeSupported ? 1 : 0,
+                  snapshot.writeNoResponseSupported ? 1 : 0, (unsigned long)snapshot.requestCount,
+                  snapshot.lastRequestCommand, snapshot.lastRequestOk ? 1 : 0,
+                  (unsigned long)snapshot.notificationCount, (unsigned long)snapshot.notificationBytes,
+                  (unsigned long)snapshot.frameCount, (unsigned long)snapshot.checksumFailCount);
+    }
+  }
+
+  if (cfg.enableBms && cfg.enableDeyeCan && bms.online)
     sendDeyeCanTelemetry();
 
   maintainLogStreamClients();

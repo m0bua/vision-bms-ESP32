@@ -32,10 +32,34 @@ struct BmsMonitorControl
   uint8_t addressType = 0;
 };
 
+struct PendingBmsControl
+{
+  bool pending = false;
+  uint8_t command = 0;
+  bool enabled = false;
+};
+
+struct PendingJkSettings
+{
+  bool pending = false;
+  uint8_t command = 0;
+  int32_t value = 0;
+};
+
+struct PendingBalancerSettings
+{
+  bool pending = false;
+  uint16_t startMillivolts = 0;
+  uint16_t deltaMillivolts = 0;
+};
+
 ScanState scanState;
 MonitorControl monitorControl;
+PendingBalancerSettings pendingBalancerSettings;
 DalyBleSnapshot monitorSnapshot = {};
 BmsMonitorControl bmsMonitorControl;
+PendingBmsControl pendingBmsControl;
+PendingJkSettings pendingJkSettings;
 BmsBleSnapshot bmsBleSnapshot = {};
 portMUX_TYPE scanStateMux = portMUX_INITIALIZER_UNLOCKED;
 portMUX_TYPE monitorMux = portMUX_INITIALIZER_UNLOCKED;
@@ -130,6 +154,15 @@ void processDalyFrame(const uint8_t *frame)
     monitorSnapshot.balanceRawValid = true;
     monitorSnapshot.balanceUpdateMs = millis();
   }
+  else if (command == 0x5F)
+  {
+    monitorSnapshot.balanceStartMillivolts = (uint16_t)((frame[4] << 8) | frame[5]);
+    monitorSnapshot.balanceDeltaMillivolts = (uint16_t)((frame[6] << 8) | frame[7]);
+    monitorSnapshot.settingsValid = monitorSnapshot.balanceStartMillivolts >= 1000 && monitorSnapshot.balanceStartMillivolts <= 5000 &&
+                                    monitorSnapshot.balanceDeltaMillivolts > 0;
+    if (monitorSnapshot.settingsValid)
+      monitorSnapshot.settingsUpdateMs = millis();
+  }
 }
 
 void notifyCallback(NimBLERemoteCharacteristic *, uint8_t *data, size_t length, bool)
@@ -220,12 +253,50 @@ void processBmsDalyFrame(const uint8_t *frame)
 
 void processJkFrame(const uint8_t *frame)
 {
-  if (frame[0] != 0x55 || frame[1] != 0xAA || frame[2] != 0xEB || frame[3] != 0x90 || frame[4] != 0x02)
+  ++bmsBleSnapshot.frameCount;
+  if (frame[0] != 0x55 || frame[1] != 0xAA || frame[2] != 0xEB || frame[3] != 0x90)
     return;
   uint8_t checksum = 0;
   for (uint16_t i = 0; i < 299; ++i)
     checksum += frame[i];
   if (checksum != frame[299])
+  {
+    ++bmsBleSnapshot.checksumFailCount;
+    return;
+  }
+
+  if (frame[4] == 0x01)
+  {
+    for (uint8_t command = 1; command <= 34; ++command)
+      bmsBleSnapshot.settingsRaw[command] = (int32_t)readLe32(frame + 2 + command * 4);
+    const uint32_t triggerMillivolts = (uint32_t)bmsBleSnapshot.settingsRaw[0x06];
+    const uint32_t startMillivolts = (uint32_t)bmsBleSnapshot.settingsRaw[0x22];
+    if (triggerMillivolts >= 1 && triggerMillivolts <= 1000 && startMillivolts >= 1000 && startMillivolts <= 5000)
+    {
+      bmsBleSnapshot.balanceTriggerMillivolts = triggerMillivolts;
+      bmsBleSnapshot.balanceStartMillivolts = startMillivolts;
+      bmsBleSnapshot.settingsValid = true;
+      bmsBleSnapshot.settingsUpdateMs = millis();
+      if (bmsBleSnapshot.settingsWriteStatus == 2 &&
+          bmsBleSnapshot.settingsRaw[pendingJkSettings.command] == pendingJkSettings.value)
+      {
+        bmsBleSnapshot.settingsWriteStatus = 3;
+      }
+    }
+    return;
+  }
+  if (frame[4] == 0x03)
+  {
+    memcpy(bmsBleSnapshot.supportedCommands, frame + 150, sizeof(bmsBleSnapshot.supportedCommands));
+    memcpy(bmsBleSnapshot.deviceId, frame + 6, 16);
+    bmsBleSnapshot.deviceId[16] = '\0';
+    for (uint8_t i = 0; i < 16 && bmsBleSnapshot.deviceId[i] != '\0'; ++i)
+      if ((uint8_t)bmsBleSnapshot.deviceId[i] < 0x20 || (uint8_t)bmsBleSnapshot.deviceId[i] > 0x7E)
+        bmsBleSnapshot.deviceId[i] = '\0';
+    bmsBleSnapshot.deviceInfoValid = true;
+    return;
+  }
+  if (frame[4] != 0x02)
     return;
 
   uint8_t cellCount = 0;
@@ -245,8 +316,10 @@ void processJkFrame(const uint8_t *frame)
   bmsBleSnapshot.cellCount = cellCount;
   bmsBleSnapshot.packVoltage = readLe32(frame + 150) / 1000.0f;
   bmsBleSnapshot.current = (int32_t)readLe32(frame + 158) / 1000.0f;
-  bmsBleSnapshot.temperaturesC[0] = (int16_t)readLe16(frame + 162) / 10;
-  bmsBleSnapshot.temperaturesC[1] = (int16_t)readLe16(frame + 164) / 10;
+  const int16_t rawTemp1 = (int16_t)readLe16(frame + 162);
+  const int16_t rawTemp2 = (int16_t)readLe16(frame + 164);
+  bmsBleSnapshot.temperaturesC[0] = rawTemp1 == -2000 || rawTemp1 < -400 || rawTemp1 > 1000 ? INT16_MIN : rawTemp1 / 10;
+  bmsBleSnapshot.temperaturesC[1] = rawTemp2 == -2000 || rawTemp2 < -400 || rawTemp2 > 1000 ? INT16_MIN : rawTemp2 / 10;
   bmsBleSnapshot.soc = frame[173];
   bmsBleSnapshot.soh = frame[190];
   bmsBleSnapshot.updateMs = millis();
@@ -293,6 +366,8 @@ void processJkNotification(const uint8_t *data, size_t length)
 void bmsNotifyCallback(NimBLERemoteCharacteristic *, uint8_t *data, size_t length, bool)
 {
   portENTER_CRITICAL(&bmsBleMux);
+  ++bmsBleSnapshot.notificationCount;
+  bmsBleSnapshot.notificationBytes += length;
   if (activeBmsBleModel == BMS_BLE_MODEL_JKONG)
   {
     processJkNotification(data, length);
@@ -384,6 +459,17 @@ bool requestDalyCommand(NimBLERemoteCharacteristic *writer, uint8_t command)
   return writer->writeValue(request, sizeof(request), false);
 }
 
+bool requestDalyBalancerSettings(NimBLERemoteCharacteristic *writer, uint16_t startMillivolts, uint16_t deltaMillivolts)
+{
+  uint8_t request[13] = {0xA5, 0x40, 0x1F, 0x08,
+                         (uint8_t)(startMillivolts >> 8), (uint8_t)startMillivolts,
+                         (uint8_t)(deltaMillivolts >> 8), (uint8_t)deltaMillivolts,
+                         0, 0, 0, 0, 0};
+  for (uint8_t i = 0; i < 12; ++i)
+    request[12] += request[i];
+  return writer->writeValue(request, sizeof(request), false);
+}
+
 BmsMonitorControl getBmsMonitorControl()
 {
   BmsMonitorControl control = {};
@@ -403,6 +489,51 @@ bool requestJkCommand(NimBLERemoteCharacteristic *writer, uint8_t command)
   return writer->writeValue(request, sizeof(request), false);
 }
 
+bool requestJkCommandTracked(NimBLERemoteCharacteristic *writer, uint8_t command)
+{
+  const bool ok = requestJkCommand(writer, command);
+  portENTER_CRITICAL(&bmsBleMux);
+  ++bmsBleSnapshot.requestCount;
+  bmsBleSnapshot.lastRequestCommand = command;
+  bmsBleSnapshot.lastRequestOk = ok;
+  portEXIT_CRITICAL(&bmsBleMux);
+  return ok;
+}
+
+bool requestJkControl(NimBLERemoteCharacteristic *writer, uint8_t command, bool enabled)
+{
+  static uint8_t counter = 0;
+  uint8_t request[20] = {0xAA, 0x55, 0x90, 0xEB, command, 4};
+  request[6] = enabled ? 1 : 0;
+  request[16] = counter++;
+  for (uint8_t i = 0; i < 19; ++i)
+    request[19] += request[i];
+  return writer->writeValue(request, sizeof(request), false);
+}
+
+bool requestJkValue(NimBLERemoteCharacteristic *writer, uint8_t command, uint32_t value)
+{
+  static uint8_t counter = 0;
+  uint8_t request[20] = {0xAA, 0x55, 0x90, 0xEB, command, 4};
+  request[6] = (uint8_t)value;
+  request[7] = (uint8_t)(value >> 8);
+  request[8] = (uint8_t)(value >> 16);
+  request[9] = (uint8_t)(value >> 24);
+  request[16] = counter++;
+  for (uint8_t i = 0; i < 19; ++i)
+    request[19] += request[i];
+  return writer->writeValue(request, sizeof(request), false);
+}
+
+bool requestDalyControl(NimBLERemoteCharacteristic *writer, uint8_t command, bool enabled)
+{
+  uint8_t request[13] = {0xA5, 0x40, command, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  request[4] = enabled ? 0 : 1;
+  for (uint8_t i = 0; i < 12; ++i)
+    request[12] += request[i];
+  return writer->writeValue(request, sizeof(request), false);
+}
+
 void bmsMonitorTask(void *)
 {
   NimBLEClient *client = nullptr;
@@ -412,10 +543,21 @@ void bmsMonitorTask(void *)
   uint8_t connectedAddressType = 0;
   uint8_t connectedModel = BMS_BLE_MODEL_NONE;
   uint32_t lastDalyRequestMs = 0;
+  uint32_t lastJkRequestMs = 0;
+  uint32_t jkFrameCountAtConnect = 0;
+  uint8_t lastJkSettingLogStatus = 0;
 
   while (true)
   {
     const BmsMonitorControl control = getBmsMonitorControl();
+    PendingBmsControl requested = {};
+    portENTER_CRITICAL(&bmsBleMux);
+    if (pendingBmsControl.pending)
+    {
+      requested = pendingBmsControl;
+      pendingBmsControl.pending = false;
+    }
+    portEXIT_CRITICAL(&bmsBleMux);
     const bool enabled = control.model != BMS_BLE_MODEL_NONE && control.address[0] != '\0';
     const bool scanning = isDalyBleScanRunning();
     const bool changed = control.model != connectedModel || strcmp(control.address, connectedAddress) != 0 || control.addressType != connectedAddressType;
@@ -484,8 +626,17 @@ void bmsMonitorTask(void *)
       {
         if (control.model == BMS_BLE_MODEL_JKONG)
         {
-          notifyCharacteristic = service->getCharacteristic(NimBLEUUID((uint16_t)0xFFE1));
-          writeCharacteristic = notifyCharacteristic;
+          const NimBLEUUID jkUuid((uint16_t)0xFFE1);
+          std::vector<NimBLERemoteCharacteristic *> *characteristics = service->getCharacteristics(true);
+          for (NimBLERemoteCharacteristic *characteristic : *characteristics)
+          {
+            if (characteristic->getUUID() != jkUuid)
+              continue;
+            if (!notifyCharacteristic && characteristic->canNotify())
+              notifyCharacteristic = characteristic;
+            if (!writeCharacteristic && (characteristic->canWrite() || characteristic->canWriteNoResponse()))
+              writeCharacteristic = characteristic;
+          }
         }
         else
         {
@@ -493,7 +644,18 @@ void bmsMonitorTask(void *)
           writeCharacteristic = service->getCharacteristic(NimBLEUUID((uint16_t)0xFFF2));
         }
       }
-      if (!notifyCharacteristic || !writeCharacteristic || !notifyCharacteristic->canNotify() || !writeCharacteristic->canWrite() || !notifyCharacteristic->subscribe(true, bmsNotifyCallback, false))
+      const bool notifySupported = notifyCharacteristic && notifyCharacteristic->canNotify();
+      const bool writeSupported = writeCharacteristic && writeCharacteristic->canWrite();
+      const bool writeNoResponseSupported = writeCharacteristic && writeCharacteristic->canWriteNoResponse();
+      const bool notifyCccdFound = notifyCharacteristic && notifyCharacteristic->getDescriptor(NimBLEUUID((uint16_t)0x2902));
+      const bool notifySubscribed = notifySupported && notifyCccdFound && notifyCharacteristic->subscribe(true, bmsNotifyCallback, true);
+      portENTER_CRITICAL(&bmsBleMux);
+      bmsBleSnapshot.notifyCccdFound = notifyCccdFound;
+      bmsBleSnapshot.notifySubscribed = notifySubscribed;
+      bmsBleSnapshot.writeSupported = writeSupported;
+      bmsBleSnapshot.writeNoResponseSupported = writeNoResponseSupported;
+      portEXIT_CRITICAL(&bmsBleMux);
+      if (!notifyCharacteristic || !writeCharacteristic || !notifySupported || !writeSupported || !notifySubscribed)
       {
         client->disconnect();
         NimBLEDevice::deleteClient(client);
@@ -520,12 +682,26 @@ void bmsMonitorTask(void *)
       bmsBleSnapshot.connected = true;
       copyString(bmsBleSnapshot.state, sizeof(bmsBleSnapshot.state), "connected");
       copyString(bmsBleSnapshot.address, sizeof(bmsBleSnapshot.address), control.address);
+      if (control.model == BMS_BLE_MODEL_JKONG)
+      {
+        bmsBleSnapshot.settingsValid = false;
+        bmsBleSnapshot.deviceInfoValid = false;
+        bmsBleSnapshot.settingsWriteStatus = 0;
+        memset(bmsBleSnapshot.supportedCommands, 0, sizeof(bmsBleSnapshot.supportedCommands));
+        lastJkSettingLogStatus = 0;
+      }
+      jkFrameCountAtConnect = bmsBleSnapshot.frameCount;
       portEXIT_CRITICAL(&bmsBleMux);
       if (control.model == BMS_BLE_MODEL_JKONG)
       {
-        requestJkCommand(writeCharacteristic, 0x96);
-        vTaskDelay(pdMS_TO_TICKS(150));
-        requestJkCommand(writeCharacteristic, 0x97);
+        const bool settingsRequested = requestJkCommandTracked(writeCharacteristic, 0x96);
+        // JK02 replies asynchronously; allow the first request's frame and
+        // acknowledgement to arrive before asking for device info. Sending
+        // both back-to-back can make some firmware drop the cell-data stream.
+        vTaskDelay(pdMS_TO_TICKS(600));
+        const bool deviceInfoRequested = requestJkCommandTracked(writeCharacteristic, 0x97);
+        lastJkRequestMs = millis();
+        Serial.printf("[D] [BMS] JK requests 0x96=%u 0x97=%u\n", settingsRequested ? 1 : 0, deviceInfoRequested ? 1 : 0);
       }
       else
       {
@@ -544,6 +720,78 @@ void bmsMonitorTask(void *)
       requestDalyCommand(writeCharacteristic, 0x94);
       requestDalyCommand(writeCharacteristic, 0x95);
       lastDalyRequestMs = millis();
+    }
+    if (client && client->isConnected() && control.model == BMS_BLE_MODEL_JKONG &&
+        millis() - lastJkRequestMs >= 5000 && getBmsBleSnapshot().frameCount == jkFrameCountAtConnect)
+    {
+      requestJkCommandTracked(writeCharacteristic, 0x96);
+      vTaskDelay(pdMS_TO_TICKS(600));
+      requestJkCommandTracked(writeCharacteristic, 0x97);
+      lastJkRequestMs = millis();
+    }
+    if (requested.pending && client && client->isConnected() && writeCharacteristic)
+    {
+      if (control.model == BMS_BLE_MODEL_JKONG)
+        requestJkControl(writeCharacteristic, requested.command, requested.enabled);
+      else if (control.model == BMS_BLE_MODEL_DALY)
+        requestDalyControl(writeCharacteristic, requested.command, requested.enabled);
+    }
+    PendingJkSettings requestedSettings = {};
+    portENTER_CRITICAL(&bmsBleMux);
+    if (pendingJkSettings.pending)
+    {
+      requestedSettings = pendingJkSettings;
+      pendingJkSettings.pending = false;
+    }
+    portEXIT_CRITICAL(&bmsBleMux);
+    if (requestedSettings.pending && client && client->isConnected() && control.model == BMS_BLE_MODEL_JKONG && writeCharacteristic)
+    {
+      const bool settingSent = requestJkValue(writeCharacteristic, requestedSettings.command, (uint32_t)requestedSettings.value);
+      portENTER_CRITICAL(&bmsBleMux);
+      if (settingSent)
+      {
+        pendingJkSettings = requestedSettings;
+        pendingJkSettings.pending = false;
+        bmsBleSnapshot.settingsWriteStatus = 2;
+        bmsBleSnapshot.settingsWriteStartedMs = millis();
+      }
+      else
+      {
+        bmsBleSnapshot.settingsWriteStatus = 5;
+      }
+      portEXIT_CRITICAL(&bmsBleMux);
+      if (settingSent)
+      {
+        vTaskDelay(pdMS_TO_TICKS(350));
+        requestJkCommandTracked(writeCharacteristic, 0x96);
+      }
+    }
+    else if (requestedSettings.pending)
+    {
+      portENTER_CRITICAL(&bmsBleMux);
+      bmsBleSnapshot.settingsWriteStatus = 5;
+      portEXIT_CRITICAL(&bmsBleMux);
+    }
+    portENTER_CRITICAL(&bmsBleMux);
+    if (bmsBleSnapshot.settingsWriteStatus == 2 && millis() - bmsBleSnapshot.settingsWriteStartedMs > 5000)
+      bmsBleSnapshot.settingsWriteStatus = bmsBleSnapshot.settingsValid && bmsBleSnapshot.settingsUpdateMs >= bmsBleSnapshot.settingsWriteStartedMs ? 4 : 6;
+    const uint8_t settingStatus = bmsBleSnapshot.settingsWriteStatus;
+    const uint8_t settingCommand = bmsBleSnapshot.settingsWriteCommand;
+    const int32_t settingValue = settingCommand <= 34 ? bmsBleSnapshot.settingsRaw[settingCommand] : 0;
+    portEXIT_CRITICAL(&bmsBleMux);
+    if (settingStatus != lastJkSettingLogStatus)
+    {
+      if (settingStatus == 2)
+        debugPrintf("[BMS] JK setting 0x%02X write sent; awaiting read-back", settingCommand);
+      else if (settingStatus == 3)
+        debugPrintf("[BMS] JK setting 0x%02X confirmed: %ld", settingCommand, (long)settingValue);
+      else if (settingStatus == 4)
+        debugPrintf("[BMS] JK setting 0x%02X read-back mismatch; current=%ld", settingCommand, (long)settingValue);
+      else if (settingStatus == 5)
+        debugPrintf("[BMS] JK setting 0x%02X write failed", settingCommand);
+      else if (settingStatus == 6)
+        debugPrintf("[BMS] JK setting 0x%02X read-back timed out", settingCommand);
+      lastJkSettingLogStatus = settingStatus;
     }
     vTaskDelay(pdMS_TO_TICKS(100));
   }
@@ -667,7 +915,16 @@ void monitorTask(void *)
 
     static uint32_t lastCellRequestMs = 0;
     static uint32_t lastBalanceRequestMs = 0;
+    static uint32_t lastSettingsRequestMs = 0;
     const uint32_t now = millis();
+    PendingBalancerSettings requestedSettings = {};
+    portENTER_CRITICAL(&monitorMux);
+    if (pendingBalancerSettings.pending)
+    {
+      requestedSettings = pendingBalancerSettings;
+      pendingBalancerSettings.pending = false;
+    }
+    portEXIT_CRITICAL(&monitorMux);
     if (client && client->isConnected() && writeCharacteristic)
     {
       if (now - lastCellRequestMs >= 2000)
@@ -689,6 +946,21 @@ void monitorTask(void *)
           setMonitorState("write failed", false);
         }
         lastBalanceRequestMs = now;
+      }
+      if (now - lastSettingsRequestMs >= 5000)
+      {
+        requestDalyCommand(writeCharacteristic, 0x5F);
+        lastSettingsRequestMs = now;
+      }
+      if (requestedSettings.pending)
+      {
+        const bool accepted = requestDalyBalancerSettings(writeCharacteristic, requestedSettings.startMillivolts, requestedSettings.deltaMillivolts);
+        portENTER_CRITICAL(&monitorMux);
+        ++monitorSnapshot.settingsWriteEvent;
+        monitorSnapshot.settingsWriteAccepted = accepted;
+        monitorSnapshot.settingsWriteStartMs = millis();
+        portEXIT_CRITICAL(&monitorMux);
+        lastSettingsRequestMs = 0;
       }
     }
     vTaskDelay(pdMS_TO_TICKS(100));
@@ -740,6 +1012,13 @@ void configureBmsBleMonitor(uint8_t model, const char *address, uint8_t addressT
   bmsMonitorControl.addressType = addressType;
   bmsBleSnapshot.enabled = model != BMS_BLE_MODEL_NONE;
   copyString(bmsBleSnapshot.address, sizeof(bmsBleSnapshot.address), address);
+  if (model != BMS_BLE_MODEL_JKONG)
+  {
+    bmsBleSnapshot.settingsValid = false;
+    bmsBleSnapshot.deviceInfoValid = false;
+    bmsBleSnapshot.settingsWriteStatus = 0;
+    memset(bmsBleSnapshot.supportedCommands, 0, sizeof(bmsBleSnapshot.supportedCommands));
+  }
   if (model == BMS_BLE_MODEL_NONE)
     copyString(bmsBleSnapshot.state, sizeof(bmsBleSnapshot.state), "disabled");
   else if (address == nullptr || address[0] == '\0')
@@ -817,5 +1096,54 @@ BmsBleSnapshot getBmsBleSnapshot()
   const BmsBleSnapshot snapshot = bmsBleSnapshot;
   portEXIT_CRITICAL(&bmsBleMux);
   return snapshot;
+}
+
+bool queueBmsBleControl(uint8_t command, bool enabled)
+{
+  portENTER_CRITICAL(&bmsBleMux);
+  const bool connected = bmsBleSnapshot.connected && bmsMonitorControl.model != BMS_BLE_MODEL_NONE;
+  const bool available = !pendingBmsControl.pending;
+  if (connected && available)
+  {
+    pendingBmsControl.pending = true;
+    pendingBmsControl.command = command;
+    pendingBmsControl.enabled = enabled;
+  }
+  portEXIT_CRITICAL(&bmsBleMux);
+  return connected && available;
+}
+
+bool queueJkSetting(uint8_t command, int32_t value)
+{
+  portENTER_CRITICAL(&bmsBleMux);
+  const bool supported = bmsBleSnapshot.deviceInfoValid &&
+                         (bmsBleSnapshot.supportedCommands[command / 8] & (uint8_t)(1U << (command % 8))) != 0;
+  const bool connected = bmsBleSnapshot.connected && bmsBleSnapshot.settingsValid && supported && bmsMonitorControl.model == BMS_BLE_MODEL_JKONG;
+  const bool available = !pendingJkSettings.pending && bmsBleSnapshot.settingsWriteStatus != 1 && bmsBleSnapshot.settingsWriteStatus != 2;
+  if (connected && available)
+  {
+    pendingJkSettings.pending = true;
+    pendingJkSettings.command = command;
+    pendingJkSettings.value = value;
+    bmsBleSnapshot.settingsWriteStatus = 1;
+    bmsBleSnapshot.settingsWriteCommand = command;
+  }
+  portEXIT_CRITICAL(&bmsBleMux);
+  return connected && available;
+}
+
+bool queueDalyBalancerSettings(uint16_t startMillivolts, uint16_t deltaMillivolts)
+{
+  portENTER_CRITICAL(&monitorMux);
+  const bool connected = monitorControl.enabled && monitorSnapshot.connected;
+  const bool available = !pendingBalancerSettings.pending;
+  if (connected && available)
+  {
+    pendingBalancerSettings.pending = true;
+    pendingBalancerSettings.startMillivolts = startMillivolts;
+    pendingBalancerSettings.deltaMillivolts = deltaMillivolts;
+  }
+  portEXIT_CRITICAL(&monitorMux);
+  return connected && available;
 }
 

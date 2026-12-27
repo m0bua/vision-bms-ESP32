@@ -26,6 +26,10 @@ extern const char UI_SHARED_CSS[] PROGMEM = R"rawliteral(
     body{margin:0;font-family:Arial,Helvetica,sans-serif;background:var(--bg);color:var(--text)}
   .muted{color:var(--muted)}
   .ok{color:var(--ok)} .warn{color:var(--warn)} .bad{color:var(--bad)}
+  button,.btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel2);color:var(--text);font:inherit;font-size:13px;font-weight:600;line-height:1.2;cursor:pointer;transition:border-color .15s ease,background .15s ease,opacity .15s ease}
+  button:hover,.btn:hover{border-color:var(--accent);background:rgba(85,119,0,.14)}
+  button:disabled,.btn:disabled{opacity:.55;cursor:wait}
+  .btn.secondary{background:var(--panel2);color:var(--text)}
   a{color:var(--accent-text);text-decoration:none}
   .top-nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
   .top-nav a{display:inline-flex;align-items:center;padding:6px 12px;border-radius:999px;border:1px solid var(--line);background:var(--panel2);color:var(--text);font-size:13px;line-height:1.2;white-space:nowrap}
@@ -130,6 +134,8 @@ extern const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
     .cell.good{border-color:var(--ok)} .cell.warn{border-color:var(--warn)} .cell.bad{border-color:var(--bad)}
     .cell-name{color:var(--muted);font-size:12px}.cell-voltage{font-weight:700;margin-top:5px}
     .cell-delta{color:var(--muted);font-size:11px;margin-top:4px}
+    .balance-settings-form label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:13px}
+    .balance-settings-form input{min-width:145px}
     [hidden]{display:none!important}
     .tech summary{cursor:pointer;font-weight:700}.tech[open] summary{margin-bottom:12px}
     @media(max-width:700px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-cells{grid-template-columns:repeat(3,minmax(0,1fr))}}
@@ -139,7 +145,7 @@ extern const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
 <body>
   <div class="wrap">
     <div class="hero">
-      <div><h1 style="margin:0">Dashboard</h1><div class="muted">BMS first, balancer fallback</div></div>
+      <div><h1 style="margin:0">Dashboard</h1></div>
       __TOP_ACTION__
     </div>
     <div class="card">
@@ -221,10 +227,11 @@ extern const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
     async function refresh() {
       try {
         const [bmsResponse, balancerResponse] = await Promise.all([
-          fetch('/json', {cache: 'no-store'}), fetch('/daly/data', {cache: 'no-store'})
+          fetch('/dashboard/data', {cache: 'no-store'})
         ]);
-        const bms = await bmsResponse.json();
-        const balancer = await balancerResponse.json();
+        const data = await bmsResponse.json();
+        const bms = data.bms || {};
+        const balancer = data.balancer || {};
         const bmsOnline = !!(bms.status && bms.status.online);
         let values = [];
         if (bmsOnline) {
@@ -249,13 +256,13 @@ extern const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
           setTileVisible('batteryStatusTile', false); setTileVisible('packVoltageTile', false);
           setTileVisible('currentTile', false); setTileVisible('powerTile', false);
           setTileVisible('socTile', false); setTileVisible('sohTile', false);
-          setMessage('BMS is offline. Showing available cell-voltage telemetry from the balancer.');
+          setMessage('');
         } else {
           setText('source', 'No data');
           setTileVisible('batteryStatusTile', false); setTileVisible('packVoltageTile', false);
           setTileVisible('currentTile', false); setTileVisible('powerTile', false);
           setTileVisible('socTile', false); setTileVisible('sohTile', false);
-          setMessage('BMS is offline and balancer cell telemetry is unavailable.');
+          setMessage('');
         }
         byId('cellCard').hidden = !values.length;
         setTileVisible('cellDeltaTile', values.length > 0);
@@ -325,6 +332,16 @@ extern const char INDEX_HTML[] PROGMEM = R"rawliteral(
     .cell .v{font-weight:700;margin-top:6px}
     .cell .cell-delta{color:var(--muted);font-size:11px;margin-top:4px}
     .tech summary{cursor:pointer;font-weight:700}.tech[open] summary{margin-bottom:12px}
+    .control-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+    .settings-form{margin-top:16px;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--panel2)}
+    .settings-form h3{margin:0 0 12px}
+    .settings-form .form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:12px}
+    .settings-form label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:13px}
+    .settings-form input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel);color:var(--text);font:inherit}
+    .jk-settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+    .jk-setting-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:end;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+    .jk-setting-row .jk-setting-status{grid-column:1/-1;font-size:12px;color:var(--muted);min-height:1em}
+    .bms-control-spoiler{margin-top:14px}
     .bar{height:10px;background:var(--panel);border:1px solid var(--line);border-radius:999px;overflow:hidden}
     .fill{height:100%;background:var(--fill-mid)}
     .fill.low{background:var(--fill-low)}
@@ -343,7 +360,8 @@ extern const char INDEX_HTML[] PROGMEM = R"rawliteral(
     @media (max-width:1100px){.grid-cells{grid-template-columns:repeat(3,minmax(0,1fr))}}
     @media (max-width:900px){.half{grid-column:span 12}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-cells{grid-template-columns:repeat(5,minmax(0,1fr))}}
     @media (max-width:650px){.grid-cells{grid-template-columns:repeat(3,minmax(0,1fr))}}
-    @media (max-width:560px){.hero{flex-direction:column;align-items:flex-start}.hero-actions{justify-content:flex-start}.stats{grid-template-columns:1fr}.overview-grid{grid-template-columns:1fr}}
+    @media (max-width:700px){.jk-settings-grid{grid-template-columns:1fr}}
+    @media (max-width:560px){.hero{flex-direction:column;align-items:flex-start}.hero-actions{justify-content:flex-start}.stats{grid-template-columns:1fr}.overview-grid{grid-template-columns:1fr}.settings-form .form-grid{grid-template-columns:1fr}}
   </style>
 </head>
 <body>
@@ -501,6 +519,74 @@ __UI_SHARED_JS__
         setText('cellAvg', fmt(cells.avg_v || 0, 3) + ' V');
         setText('cellMax', fmt(cells.max_v || 0, 3) + ' V');
         setText('cellDelta', fmt(cells.delta_v || 0, 3) + ' V');
+        const bmsSettings = data.bms || {};
+        const settingsContainer = byId('jkSettingsFields');
+        const settingsMessage = byId('jkSettingsMessage');
+        if (settingsContainer && settingsMessage && bmsSettings.settings_valid && bmsSettings.device_info_valid) {
+          const definitions = bmsSettings.settings_definitions || [];
+          const signature = definitions.map((definition) => definition.command).join(',');
+          if (settingsContainer.dataset.commands !== signature) {
+            settingsContainer.innerHTML = '';
+            settingsContainer.dataset.commands = signature;
+            definitions.forEach((definition) => {
+              const row = document.createElement('div');
+              row.className = 'jk-setting-row';
+              const label = document.createElement('label');
+              label.textContent = definition.label + ' (' + definition.unit + ')';
+              const input = document.createElement('input');
+              input.type = 'number';
+              input.min = definition.minimum;
+              input.max = definition.maximum;
+              input.step = definition.step;
+              input.required = true;
+              input.dataset.command = definition.command;
+              const decimals = Number(definition.step) < 0.01 ? 3 : Number(definition.step) < 1 ? 1 : 0;
+              input.value = (Number(bmsSettings.settings_values_raw[definition.command]) / Number(definition.raw_per_unit)).toFixed(decimals);
+              label.appendChild(input);
+              const save = document.createElement('button');
+              save.type = 'button';
+              save.className = 'btn secondary';
+              save.textContent = 'Save';
+              const status = document.createElement('div');
+              status.className = 'jk-setting-status';
+              save.addEventListener('click', async () => {
+                if (!input.reportValidity()) return;
+                save.disabled = true;
+                status.textContent = 'Sending setting...';
+                try {
+                  const response = await fetch('/bms/settings', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:new URLSearchParams({command:String(definition.command), value:input.value})});
+                  const result = await response.json();
+                  status.textContent = result.message || result.error || 'Request failed';
+                  if (!response.ok) status.textContent = result.error || result.message || 'Request failed';
+                } catch (error) { status.textContent = 'Could not send setting.'; }
+                save.disabled = false;
+              });
+              row.appendChild(label);
+              row.appendChild(save);
+              row.appendChild(status);
+              settingsContainer.appendChild(row);
+            });
+            settingsMessage.textContent = definitions.length ? 'Options shown are advertised by ' + (bmsSettings.device_id || 'this JK device') + '.' : 'This JK device did not advertise writable settings supported by this interface.';
+          }
+          const writeState = Number(bmsSettings.settings_write_status || 0);
+          const writeCommand = Number(bmsSettings.settings_write_command || 0);
+          const row = settingsContainer.querySelector('[data-command="' + writeCommand + '"]')?.closest('.jk-setting-row');
+          if (row && writeState >= 3) {
+            const input = row.querySelector('input');
+            const definition = definitions.find((item) => Number(item.command) === writeCommand);
+            if (definition && document.activeElement !== input) {
+              const decimals = Number(definition.step) < 0.01 ? 3 : Number(definition.step) < 1 ? 1 : 0;
+              input.value = (Number(bmsSettings.settings_values_raw[writeCommand]) / Number(definition.raw_per_unit)).toFixed(decimals);
+            }
+            row.querySelector('.jk-setting-status').textContent = writeState === 3 ? 'JK confirmed this value.' : writeState === 4 ? 'Read-back did not match; current value shown.' : writeState === 5 ? 'JK did not accept the write request.' : 'JK did not return updated settings in time.';
+          } else if (row && (writeState === 1 || writeState === 2)) {
+            row.querySelector('.jk-setting-status').textContent = 'Waiting for JK read-back...';
+          }
+        } else if (settingsContainer && settingsMessage && !bmsSettings.device_info_valid) {
+          settingsContainer.innerHTML = '';
+          settingsContainer.dataset.commands = '';
+          settingsMessage.textContent = 'Waiting for JK model capabilities and settings.';
+        }
         const cellSlots = extractCellSlots(data);
         const cellCount = Number(cells.count || cellSlots.length || 0);
         setText('cellCount', cellCount > 0 ? String(cellCount) : '-');
@@ -516,6 +602,21 @@ __UI_SHARED_JS__
     }
     refresh();
     setInterval(refresh, 1000);
+    document.querySelectorAll('[data-bms-control]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        const enabled = button.dataset.enabled === '1';
+        const control = button.dataset.bmsControl;
+        if (!enabled && !confirm('Turn off ' + control + '? This changes the BMS output state.')) return;
+        button.disabled = true;
+        try {
+          const response = await fetch('/bms/control', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:new URLSearchParams({control, enabled:enabled ? '1' : '0'})});
+          const result = await response.json();
+          setText('controlMessage', result.message || result.error || 'Request failed');
+          if (!response.ok) setText('controlMessage', result.error || result.message || 'Request failed');
+        } catch (error) { setText('controlMessage', 'Could not send control command.'); }
+        button.disabled = false;
+      });
+    });
   </script>
 </body>
 </html>
@@ -613,7 +714,7 @@ extern const char BALANCER_HTML[] PROGMEM = R"rawliteral(
 <body>
   <div class="wrap">
     <div class="hero">
-      <div><h1 style="margin:0">DALY Active Balancer</h1><div class="muted">Separate Bluetooth telemetry</div></div>
+      <div><h1 style="margin:0">DALY Active Balancer</h1></div>
       __TOP_ACTION__
     </div>
     <div class="card">
@@ -661,7 +762,7 @@ __UI_SHARED_JS__
       const cells = data.cells_mv.map(Number);
       const min = Math.min(...cells);
       const max = Math.max(...cells);
-      setText('message', data.connected ? 'Read-only DALY BLE telemetry' : 'Showing last readings; connection is currently down.');
+      setText('message', data.connected ? 'DALY BLE telemetry' : 'Showing last readings; connection is currently down.');
       setText('cellCount', String(cells.length));
       setText('cellDelta', (Number(data.delta_mv || max - min)) + ' mV');
       setText('minCell', (min / 1000).toFixed(3) + ' V');
@@ -712,9 +813,17 @@ extern const char LOG_HTML[] PROGMEM = R"rawliteral(
   <meta name='viewport' content='width=device-width, initial-scale=1'>
   <title>BMS Logs</title>
   <style>
-    __UI_SHARED_CSS__
     body{__UI_THEME_BASE_VARS__padding:18px}
     __CUSTOM_CSS__
+    /* Keep the log page shell styled if common CSS injection is absent. */
+    *,*::before,*::after{box-sizing:border-box}
+    body{margin:0;font-family:Arial,Helvetica,sans-serif;background:var(--bg);color:var(--text)}
+    a{color:var(--accent-text);text-decoration:none}
+    .top-nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
+    .top-nav a,.top-nav .active{display:inline-flex;align-items:center;padding:6px 12px;border-radius:999px;border:1px solid var(--line);background:var(--panel2);color:var(--text);font-size:13px;line-height:1.2;white-space:nowrap}
+    .top-nav a:hover{border-color:var(--accent)}
+    .top-nav .active{border-color:var(--accent);background:rgba(85,119,0,.18);color:var(--accent-text);pointer-events:none;cursor:default}
+    .build-badge{position:fixed;right:12px;bottom:12px;z-index:30;max-width:min(360px,calc(100vw - 24px));padding:5px 10px;border-radius:999px;border:1px solid var(--line);background:rgba(22,22,22,.9);color:var(--muted);font:600 11px/1.2 Consolas,Monaco,'Courier New',monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none;box-shadow:0 10px 24px rgba(0,0,0,.22)}
     .wrap{max-width:1100px;margin:0 auto;padding-bottom:72px}
     .hero{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:18px;padding-bottom:14px;border-bottom:1px solid rgba(255,255,255,.08)}
     h1{margin:0;font-size:30px}
@@ -723,11 +832,12 @@ extern const char LOG_HTML[] PROGMEM = R"rawliteral(
     .pill.live{color:var(--ok)}
     .pill.offline{color:var(--bad)}
     .log-wrap{margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:12px;background:rgba(20,20,20,.78);backdrop-filter:blur(6px);font-family:Consolas,Monaco,'Courier New',monospace;font-size:12px;line-height:1.45;resize:vertical;box-sizing:border-box}
+    .hero{flex-wrap:wrap;min-width:0}.hero>div:first-child{min-width:0;flex:0 1 auto}.hero>.top-nav{min-width:0;max-width:100%;flex:0 1 auto}
     .log-wrap.live{overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable}
     .log-wrap.paused{overflow:auto}
     .log-head{display:flex;flex-direction:column;gap:10px;position:sticky;top:0;z-index:5;padding:0 0 12px;background:linear-gradient(to bottom, rgba(18,18,18,.99), rgba(18,18,18,.96) 72%, rgba(18,18,18,0))}
     .log-head h2{margin:0}
-    .log-controls{display:flex;flex-direction:column;align-items:stretch;gap:8px;min-width:0;padding:10px 12px;border:1px solid rgba(255,255,255,.06);border-radius:14px;background:rgba(24,24,24,.96);backdrop-filter:blur(8px)}
+    .log-controls{display:flex;flex-direction:column;align-items:stretch;gap:8px;box-sizing:border-box;width:100%;min-width:0;padding:10px 12px;border:1px solid rgba(255,255,255,.06);border-radius:14px;background:rgba(24,24,24,.96);backdrop-filter:blur(8px)}
     .log-control-row{display:flex;align-items:center;justify-content:flex-start;gap:8px;flex-wrap:wrap;min-width:0}
     #logLiveState{min-width:11ch;text-align:center;justify-content:center;display:inline-flex}
     .log-line{display:flex;gap:10px;align-items:flex-start;padding:5px .3em;border-bottom:1px solid rgba(255,255,255,0.05);word-break:break-word}
@@ -739,6 +849,7 @@ extern const char LOG_HTML[] PROGMEM = R"rawliteral(
     .log-msg{flex:1 1 auto;white-space:pre-wrap;color:var(--text)}
     .log-tag-bms{background:rgba(24,48,71,.78);color:#cfe7ff;border-color:rgba(49,101,144,.8)}
     .log-tag-can{background:rgba(23,57,47,.78);color:#c7f5e2;border-color:rgba(44,122,104,.8)}
+    .log-tag-bal{background:rgba(38,48,24,.78);color:#d9f3a5;border-color:rgba(87,112,32,.8)}
     .log-tag-cfg{background:rgba(51,43,23,.78);color:#ffe6ad;border-color:rgba(129,101,32,.8)}
     .log-tag-boot{background:rgba(47,35,62,.78);color:#eadcff;border-color:rgba(110,90,143,.8)}
     .log-tag-wifi{background:rgba(20,47,45,.78);color:#c8f0ec;border-color:rgba(42,115,111,.8)}
@@ -760,6 +871,7 @@ extern const char LOG_HTML[] PROGMEM = R"rawliteral(
     .log-filter.active{color:var(--text);box-shadow:inset 0 0 0 1px rgba(255,255,255,0.06)}
     .log-filter-bms.active{background:#183047;border-color:#316590;color:#cfe7ff}
     .log-filter-can.active{background:#17392f;border-color:#2c7a68;color:#c7f5e2}
+    .log-filter-bal.active{background:#263018;border-color:#577020;color:#d9f3a5}
     .log-filter-stat.active{background:#1d2d1d;border-color:#4f7b4f;color:#d7f0d7}
     .log-filter-cfg.active{background:#332b17;border-color:#816520;color:#ffe6ad}
     .log-filter-boot.active{background:#2f233e;border-color:#6e5a8f;color:#eadcff}
@@ -777,7 +889,7 @@ extern const char LOG_HTML[] PROGMEM = R"rawliteral(
     .log-filter-tx.active{background:rgba(111,45,92,.78);border-color:rgba(179,90,154,.85);color:#f4d5eb}
     .log-filter-toggle.active{background:#43381a;border-color:#8f7a33;color:#fff2ba}
     .log-filter:hover{border-color:var(--accent)}
-    @media (max-width:560px){.hero{flex-direction:column;align-items:flex-start}}
+    @media (max-width:560px){.hero{flex-direction:column;align-items:flex-start}.build-badge{right:8px;bottom:8px;max-width:calc(100vw - 16px);font-size:10px}}
   </style>
 </head>
 <body>
@@ -807,6 +919,7 @@ extern const char LOG_HTML[] PROGMEM = R"rawliteral(
             <div class='log-control-row'>
               <button type='button' class='log-filter log-filter-bms active' data-filter-tag='BMS'>BMS</button>
               <button type='button' class='log-filter log-filter-can active' data-filter-tag='CAN'>CAN</button>
+              <button type='button' class='log-filter log-filter-bal active' data-filter-tag='BAL'>Balancer</button>
               <button type='button' class='log-filter log-filter-stat active' data-filter-tag='STAT'>STAT</button>
               <button type='button' class='log-filter log-filter-cfg active' data-filter-tag='CFG'>CFG</button>
               <button type='button' class='log-filter log-filter-boot active' data-filter-tag='BOOT'>BOOT</button>
@@ -831,7 +944,7 @@ extern const char LOG_HTML[] PROGMEM = R"rawliteral(
     const logStateKey = 'bms.logPaused';
     const logFiltersKey = 'bms.logFilters';
     const logKindFiltersKey = 'bms.logKindFilters';
-    const allLogTags = ['BMS', 'CAN', 'STAT', 'CFG', 'BOOT', 'WIFI', 'HTTP', 'OTA', 'AP', 'D', 'GEN'];
+    const allLogTags = ['BMS', 'CAN', 'BAL', 'STAT', 'CFG', 'BOOT', 'WIFI', 'HTTP', 'OTA', 'AP', 'D', 'GEN'];
     const allLogKinds = ['info', 'warning', 'fail', 'error', 'rx', 'tx'];
     const defaultFilterState = Object.fromEntries(allLogTags.map((tag) => [tag, true]));
     const defaultKindFilterState = Object.fromEntries(allLogKinds.map((kind) => [kind, true]));
@@ -880,6 +993,7 @@ extern const char LOG_HTML[] PROGMEM = R"rawliteral(
       const upper = String(tag || 'GEN').toUpperCase();
       if (upper === 'BMS') return 'log-tag-bms';
       if (upper === 'CAN') return 'log-tag-can';
+      if (upper === 'BAL') return 'log-tag-bal';
       if (upper === 'CFG') return 'log-tag-cfg';
       if (upper === 'BOOT') return 'log-tag-boot';
       if (upper === 'WIFI') return 'log-tag-wifi';
@@ -1262,7 +1376,7 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
 
     <div class='banner'>__STATUS__</div>
 
-    <form method='post' action='/save'>
+    <form id='setup-form' data-bms-model='__BMS_MODEL_DATA__' method='post' action='/save'>
       <div class='card'>
         <div class='grid'>
           <details class='section settings-group'>
@@ -1294,12 +1408,14 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
             <div class='settings-body'>
             <div class='section-grid'>
               <div class='field half'>
+                <label for='auth_username'>Admin login</label>
+                <input id='auth_username' name='auth_username' type='text' minlength='1' maxlength='32' autocomplete='username' placeholder='Current: __AUTH_USERNAME__'>
                 <label for='auth_password'>Admin password</label>
                 <input id='auth_password' name='auth_password' type='password' minlength='8' maxlength='64' autocomplete='new-password' placeholder='Leave blank to keep current'>
                 <label for='auth_password_confirm' style='margin-top:10px'>Confirm new password</label>
                 <input id='auth_password_confirm' name='auth_password_confirm' type='password' minlength='8' maxlength='64' autocomplete='new-password' placeholder='Enter the new password again'>
                 <div class='note'>Status: <strong>__AUTH_PASSWORD_STATE__</strong>. A password is required for requests from outside this local subnet.</div>
-                <div class='note'>The browser login name is admin. HTTP traffic is not encrypted; use a trusted network or VPN for remote access.</div>
+                <div class='note'>Leave the login blank to keep the current one. HTTP traffic is not encrypted; use a trusted network or VPN for remote access.</div>
               </div>
               <div class='field half'>
                 <label for='require_local_password'>Local network access</label>
@@ -1308,6 +1424,13 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
                   <label for='require_local_password' style='margin:0'>Require password on the local network too</label>
                 </div>
                 <div class='note'>If unchecked, clients in the ESP32's subnet can open the interface without a password.</div>
+              </div>
+              <div class='field full'>
+                <div class='check'>
+                  <input id='dashboard_always_public' name='dashboard_always_public' type='checkbox' __DASH_PUBLIC_CHECKED__>
+                  <label for='dashboard_always_public' style='margin:0'>Always show dashboard without a password</label>
+                </div>
+                <div class='note'>The dashboard and its read-only telemetry endpoint will be public, including outside the local network. Other pages and controls still require authorization.</div>
               </div>
               <div class='field full'>
                 <button class='btn secondary' type='submit' name='clear_auth_password' value='1' formnovalidate onclick='return confirm("Clear the stored admin password?")'>Reset admin password</button>
@@ -1320,6 +1443,13 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
           <details class='section settings-group'>
             <summary>BMS</summary>
             <div class='settings-body'>
+            <div class='field full' style='margin-bottom:12px'>
+              <div class='check'>
+                <input id='enable_bms' name='enable_bms' type='checkbox' __ENABLE_BMS_CHECKED__>
+                <label for='enable_bms' style='margin:0'>Enable BMS</label>
+              </div>
+              <div class='note'>When disabled, BMS polling, Bluetooth monitoring, controls, logs, and the navigation tab are turned off.</div>
+            </div>
             <div class='section-grid'>
               <div class='field full'>
                 <label for='bms_model'>BMS model</label>
@@ -1333,7 +1463,7 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
               <div id='bms-transport-field' class='field full' hidden>
                 <label for='bms_transport'>Connection</label>
                 <select id='bms_transport' name='bms_transport'>
-                  <option value='bluetooth' __BMS_TRANSPORT_BLUETOOTH_SELECTED__>Bluetooth</option>
+                  <option value='bluetooth' __BMS_BT_DISABLED__ __BMS_TRANSPORT_BLUETOOTH_SELECTED__>Bluetooth</option>
                   <option value='wired' __BMS_TRANSPORT_WIRED_SELECTED__>Wired UART / RS485</option>
                 </select>
               </div>
@@ -1406,13 +1536,17 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
               </select>
             </div>
             <div id='balancer-daly-options'>
+            <div class='field full' style='margin-bottom:12px'>
+              <label for='balancer_password'>DALY parameter password</label>
+              <input id='balancer_password' name='balancer_password' type='password' value='__BALANCER_PASSWORD__' maxlength='16' autocomplete='new-password'>
+            </div>
             <div class='section-grid'>
               <div class='field full'>
                 <div class='check'>
                   <input id='enable_daly_ble' name='enable_daly_ble' type='checkbox' __ENABLE_DALY_BT_CHECKED__>
-                  <label for='enable_daly_ble' style='margin:0'>Enable separate DALY Bluetooth monitor</label>
+                  <label for='enable_daly_ble' style='margin:0'>Enable balancer</label>
                 </div>
-                <div class='note' style='margin-top:6px'>This controls only the active balancer, independently from the wired BMS.</div>
+                <div class='note' style='margin-top:6px'>When disabled, Bluetooth monitoring, scanning, logs, and the navigation tab are turned off.</div>
                 <div class='note'>BMS and balancer BLE links can run at the same time. Starting a scan briefly pauses both monitors while nearby devices are discovered.</div>
                 <div class='note'>Selected device: <strong id='daly-ble-selected'>__DALY_BLE_SELECTED__</strong></div>
                 <div class='firmware-row' style='margin-top:10px'>
@@ -1439,10 +1573,10 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
             <div id='inverter-deye-options'>
             <div class='section-grid'>
               <div class='field third toggle'>
-                <label for='enable_deye_can'>Enable Deye CAN</label>
+                <label for='enable_deye_can'>Enable inverter</label>
                 <div class='check'>
                   <input id='enable_deye_can' name='enable_deye_can' type='checkbox' __ENABLE_CAN_CHECKED__>
-                  <span class='note' style='margin:0'>Enable CAN output to Deye</span>
+                  <span class='note' style='margin:0'>Enables Deye CAN telemetry, diagnostics, logs, and the navigation tab</span>
                 </div>
               </div>
               <div class='field third can-pin'>
@@ -1546,6 +1680,8 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
     const bmsBlePicker = document.getElementById('bms-ble-picker');
     const bmsTransportField = document.getElementById('bms-transport-field');
     const bmsTransportSelect = document.getElementById('bms_transport');
+    const bmsBluetoothOption = bmsTransportSelect.querySelector('option[value="bluetooth"]');
+    const setupForm = document.getElementById('setup-form');
     const bmsWiredCommon = document.getElementById('bms-wired-common');
     const jkWiredOptions = document.getElementById('jk-wired-options');
     const bmsModelOptions = {
@@ -1558,6 +1694,10 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
         panel.hidden = bmsModelSelect.value !== model;
       });
       const vision = bmsModelSelect.value === 'vision_modbus';
+      setupForm.dataset.bmsModel = bmsModelSelect.value;
+      bmsBluetoothOption.disabled = vision;
+      bmsBluetoothOption.hidden = vision;
+      if (vision) bmsTransportSelect.value = 'wired';
       const wired = vision || bmsTransportSelect.value === 'wired';
       bmsTransportField.hidden = vision;
       bmsWiredCommon.hidden = !wired;
