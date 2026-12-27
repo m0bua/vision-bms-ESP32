@@ -7,7 +7,8 @@ extern const char UI_THEME_BASE_VARS[] PROGMEM = R"rawliteral(
   --ok:#4caf50;
   --warn:#ffb74d;
   --bad:#ef5350;
-  --accent:#80cbc4;
+  --accent:#557700;
+  --accent-text:#b5d36b;
   --panel:#1d1d1d;
   --panel2:#262626;
   --line:#353535;
@@ -25,11 +26,18 @@ extern const char UI_SHARED_CSS[] PROGMEM = R"rawliteral(
     body{margin:0;font-family:Arial,Helvetica,sans-serif;background:var(--bg);color:var(--text)}
   .muted{color:var(--muted)}
   .ok{color:var(--ok)} .warn{color:var(--warn)} .bad{color:var(--bad)}
-  a{color:var(--accent);text-decoration:none}
+  a{color:var(--accent-text);text-decoration:none}
   .top-nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
   .top-nav a{display:inline-flex;align-items:center;padding:6px 12px;border-radius:999px;border:1px solid var(--line);background:var(--panel2);color:var(--text);font-size:13px;line-height:1.2;white-space:nowrap}
   .top-nav a:hover{border-color:var(--accent)}
-  .top-nav .active{display:inline-flex;align-items:center;padding:6px 12px;border-radius:999px;border:1px solid var(--accent);background:rgba(128,203,196,.12);color:var(--accent);font-size:13px;line-height:1.2;white-space:nowrap;pointer-events:none;cursor:default}
+  .top-nav .active{display:inline-flex;align-items:center;padding:6px 12px;border-radius:999px;border:1px solid var(--accent);background:rgba(85,119,0,.18);color:var(--accent-text);font-size:13px;line-height:1.2;white-space:nowrap;pointer-events:none;cursor:default}
+  .reg-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(9.5em,1fr));gap:12px;margin-top:12px}
+  .can-grid{grid-template-columns:repeat(auto-fill,minmax(18.5em,1fr))}
+  .reg-card,.can-card{padding:12px;border-radius:14px;background:var(--panel2);border:1px solid var(--line);display:flex;flex-direction:column;gap:4px;position:relative;overflow:hidden}
+  .reg-line{line-height:1.35}.reg-code,.reg-dec{word-break:break-word}.reg-code{font:12px Consolas,Monaco,'Courier New',monospace;color:var(--muted)}.reg-name{font-size:14px;font-weight:700;margin:2px 0 1px}.reg-dec{font-size:12px;color:var(--muted);margin-top:auto}
+  .can-row{display:flex;justify-content:space-between;gap:12px;align-items:baseline;line-height:1.35;margin-top:4px}.can-k{color:var(--muted);font-size:12px;white-space:nowrap}.can-v{font-size:12px;text-align:right;word-break:break-word}
+  .reg-card-pack,.can-card-pack{border-color:#4a7bb8}.reg-card-cell,.can-card-cell{border-color:#2c7a68}.reg-card-temp,.can-card-temp{border-color:#8a6fbf}.reg-card-config,.can-card-config{border-color:#8b5e3c}.reg-card-meta,.reg-card-unknown,.can-card-meta,.can-card-unknown{border-color:#555}
+  .tech details{margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--panel2)}.tech details summary{cursor:pointer;font-weight:600}.tech details[open]>summary{margin-bottom:10px}
   .build-badge{position:fixed;right:12px;bottom:12px;z-index:30;max-width:min(360px,calc(100vw - 24px));padding:5px 10px;border-radius:999px;border:1px solid var(--line);background:rgba(22,22,22,.9);color:var(--muted);font:600 11px/1.2 Consolas,Monaco,'Courier New',monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none;box-shadow:0 10px 24px rgba(0,0,0,.22)}
   @media (max-width:560px){.top-nav{justify-content:flex-start}.top-nav a,.top-nav .active{padding:6px 10px;font-size:12px}}
   @media (max-width:560px){.build-badge{right:8px;bottom:8px;max-width:calc(100vw - 16px);font-size:10px}}
@@ -79,6 +87,205 @@ extern const char UI_SHARED_JS[] PROGMEM = R"rawliteral(
     }
     return cells;
   }
+  function cellDeviation(voltage, average, maxDiff) {
+    const deviation = Math.round((voltage - average) * 1000);
+    const distance = Math.abs(deviation);
+    const relative = distance / Math.max(1, maxDiff);
+    const tone = deviation === 0 ? '' : relative > 0.5 && distance > 15 ? 'bad' : relative > 0.2 && distance > 7 ? 'warn' : 'good';
+    return { deviation, tone };
+  }
+  function setCellGridColumns(grid, count) {
+    const maxColumns = Math.min(window.innerWidth < 500 ? 2 : window.innerWidth < 700 ? 3 : 6, count);
+    const targetColumns = Math.sqrt(count);
+    let columns = 1, bestScore = Infinity;
+    for (let candidate = 2; candidate <= maxColumns; candidate++) {
+      const remainder = count % candidate;
+      const score = (remainder === 1 ? 100 : 0) + Math.abs(candidate - targetColumns) - candidate * 0.001;
+      if (score < bestScore) { bestScore = score; columns = candidate; }
+    }
+    grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+  }
+)rawliteral";
+
+extern const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Battery Dashboard</title>
+  <style>
+    __UI_SHARED_CSS__
+    body{__UI_THEME_BASE_VARS__padding:18px}
+    __CUSTOM_CSS__
+    .wrap{max-width:1100px;margin:0 auto;padding-bottom:72px}
+    .hero{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:18px;padding-bottom:14px;border-bottom:1px solid rgba(255,255,255,.08)}
+    .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+    .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+    .stat{padding:12px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
+    .label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+    .value{font-size:20px;font-weight:700;margin-top:5px;overflow-wrap:anywhere}
+    .grid-cells{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-top:12px}
+    .cell{padding:10px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
+    .cell.good{border-color:var(--ok)} .cell.warn{border-color:var(--warn)} .cell.bad{border-color:var(--bad)}
+    .cell-name{color:var(--muted);font-size:12px}.cell-voltage{font-weight:700;margin-top:5px}
+    .cell-delta{color:var(--muted);font-size:11px;margin-top:4px}
+    [hidden]{display:none!important}
+    .tech summary{cursor:pointer;font-weight:700}.tech[open] summary{margin-bottom:12px}
+    @media(max-width:700px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-cells{grid-template-columns:repeat(3,minmax(0,1fr))}}
+    @media(max-width:500px){.hero{flex-direction:column;align-items:flex-start}.grid-cells{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hero">
+      <div><h1 style="margin:0">Dashboard</h1><div class="muted">BMS first, balancer fallback</div></div>
+      __TOP_ACTION__
+    </div>
+    <div class="card">
+      <div class="stats">
+        <div class="stat"><div class="label">Data source</div><div class="value" id="source">Loading</div></div>
+        <div class="stat" id="batteryStatusTile" hidden><div class="label">Battery status</div><div class="value" id="batteryStatus">-</div></div>
+        <div class="stat" id="sohTile" hidden><div class="label">State of health</div><div class="value" id="soh">-</div></div>
+        <div class="stat" id="socTile" hidden><div class="label">State of charge</div><div class="value" id="soc">-</div></div>
+        <div class="stat" id="packVoltageTile" hidden><div class="label">Pack voltage</div><div class="value" id="packVoltage">-</div></div>
+        <div class="stat" id="currentTile" hidden><div class="label">Current</div><div class="value" id="current">-</div></div>
+        <div class="stat" id="powerTile" hidden><div class="label">Power</div><div class="value" id="power">-</div></div>
+        <div class="stat" id="cellDeltaTile" hidden><div class="label">Cell delta</div><div class="value" id="cellDelta">-</div></div>
+      </div>
+      <div id="message" class="muted" style="margin-top:12px">Loading battery telemetry…</div>
+    </div>
+    <div class="card" id="cellCard" hidden>
+      <div class="stats">
+        <div class="stat" id="minCellTile"><div class="label">Minimum cell</div><div class="value" id="minCell">-</div></div>
+        <div class="stat" id="avgCellTile"><div class="label">Average cell</div><div class="value" id="avgCell">-</div></div>
+        <div class="stat" id="maxCellTile"><div class="label">Maximum cell</div><div class="value" id="maxCell">-</div></div>
+        <div class="stat" id="cellCountTile"><div class="label">Cell count</div><div class="value" id="cellCount">-</div></div>
+      </div>
+      <div class="grid-cells" id="cellGrid"></div>
+    </div>
+  </div>
+  __BUILD_BADGE__
+  <script>
+    const byId = (id) => document.getElementById(id);
+    const setText = (id, value) => { byId(id).textContent = value; };
+    const setTileVisible = (id, visible) => { byId(id).hidden = !visible; };
+    const setMessage = (value) => {
+      const message = byId('message');
+      message.textContent = value;
+      message.hidden = !value;
+    };
+    function renderCells(values, packVoltage) {
+      const grid = byId('cellGrid');
+      grid.replaceChildren();
+      if (!values.length) return;
+      const totalVoltage = Number.isFinite(packVoltage) && packVoltage > 0
+        ? packVoltage
+        : values.reduce((sum, value) => sum + value, 0);
+      const average = totalVoltage / values.length;
+      const deviations = values.map((voltage) => Math.round((voltage - average) * 1000));
+      const maxDiff = Math.max(1, ...deviations.map(Math.abs));
+      const maxColumns = Math.min(window.innerWidth < 500 ? 2 : window.innerWidth < 700 ? 3 : 6, values.length);
+      const targetColumns = Math.sqrt(values.length);
+      let columns = 1, bestScore = Infinity;
+      for (let candidate = 2; candidate <= maxColumns; candidate++) {
+        const remainder = values.length % candidate;
+        const singletonPenalty = remainder === 1 ? 100 : 0;
+        const score = singletonPenalty + Math.abs(candidate - targetColumns) - candidate * 0.001;
+        if (score < bestScore) { bestScore = score; columns = candidate; }
+      }
+      grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+      values.forEach((voltage, index) => {
+        const cell = document.createElement('div');
+        const deviation = deviations[index];
+        const distance = Math.abs(deviation);
+        if (deviation !== 0) {
+          const relative = distance / maxDiff;
+          cell.className = 'cell' + (relative > 0.5 && distance > 15 ? ' bad' : relative > 0.2 && distance > 7 ? ' warn' : ' good');
+        } else {
+          cell.className = 'cell';
+        }
+        const name = document.createElement('div');
+        name.className = 'cell-name';
+        name.textContent = 'Cell ' + (index + 1);
+        const value = document.createElement('div');
+        value.className = 'cell-voltage';
+        value.textContent = voltage.toFixed(3) + ' V';
+        const delta = document.createElement('div');
+        delta.className = 'cell-delta';
+        delta.textContent = (deviation > 0 ? '+' : '') + deviation + ' mV';
+        cell.append(name, value, delta);
+        grid.append(cell);
+      });
+    }
+    async function refresh() {
+      try {
+        const [bmsResponse, balancerResponse] = await Promise.all([
+          fetch('/json', {cache: 'no-store'}), fetch('/daly/data', {cache: 'no-store'})
+        ]);
+        const bms = await bmsResponse.json();
+        const balancer = await balancerResponse.json();
+        const bmsOnline = !!(bms.status && bms.status.online);
+        let values = [];
+        if (bmsOnline) {
+          const pack = bms.pack || {}, cells = bms.cells || {};
+          values = (cells.voltages_v || []).map(Number).filter((v) => Number.isFinite(v) && v > 0);
+          const voltage = Number(pack.voltage_v || 0);
+          const current = Number(pack.current_a || 0);
+          setText('source', 'BMS');
+          setTileVisible('batteryStatusTile', true); setTileVisible('packVoltageTile', true);
+          setTileVisible('currentTile', true); setTileVisible('powerTile', true);
+          setTileVisible('socTile', true); setTileVisible('sohTile', true);
+          setText('batteryStatus', Math.abs(current) < 0.1 ? 'Idle' : current > 0 ? 'Charging' : 'Discharging');
+          setText('packVoltage', voltage.toFixed(2) + ' V');
+          setText('current', current.toFixed(2) + ' A');
+          setText('power', (voltage * current).toFixed(0) + ' W');
+          setText('soc', (pack.soc_pct ?? '-') + '%');
+          setText('soh', (pack.soh_pct ?? '-') + '%');
+          setMessage('');
+        } else if (balancer.enabled && balancer.cells_valid && Array.isArray(balancer.cells_mv)) {
+          values = balancer.cells_mv.map((mv) => Number(mv) / 1000).filter((v) => Number.isFinite(v) && v > 0);
+          setText('source', 'DALY Balancer');
+          setTileVisible('batteryStatusTile', false); setTileVisible('packVoltageTile', false);
+          setTileVisible('currentTile', false); setTileVisible('powerTile', false);
+          setTileVisible('socTile', false); setTileVisible('sohTile', false);
+          setMessage('BMS is offline. Showing available cell-voltage telemetry from the balancer.');
+        } else {
+          setText('source', 'No data');
+          setTileVisible('batteryStatusTile', false); setTileVisible('packVoltageTile', false);
+          setTileVisible('currentTile', false); setTileVisible('powerTile', false);
+          setTileVisible('socTile', false); setTileVisible('sohTile', false);
+          setMessage('BMS is offline and balancer cell telemetry is unavailable.');
+        }
+        byId('cellCard').hidden = !values.length;
+        setTileVisible('cellDeltaTile', values.length > 0);
+        const packVoltage = bmsOnline ? Number((bms.pack || {}).voltage_v || 0) : 0;
+        renderCells(values, packVoltage);
+        setText('cellCount', values.length || '-');
+        if (values.length) {
+          const min = Math.min(...values), max = Math.max(...values);
+          setText('minCell', min.toFixed(3) + ' V');
+          setText('avgCell', (values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(3) + ' V');
+          setText('maxCell', max.toFixed(3) + ' V');
+          setText('cellDelta', Math.round((max - min) * 1000) + ' mV');
+        } else {
+          setText('minCell', '-'); setText('avgCell', '-'); setText('maxCell', '-'); setText('cellDelta', '-');
+        }
+      } catch (error) {
+        setText('source', 'Unavailable');
+        setTileVisible('batteryStatusTile', false); setTileVisible('packVoltageTile', false);
+        setTileVisible('currentTile', false); setTileVisible('powerTile', false);
+        setTileVisible('socTile', false); setTileVisible('sohTile', false); setTileVisible('cellDeltaTile', false);
+        byId('cellCard').hidden = true;
+        byId('cellGrid').replaceChildren();
+        setMessage('Could not read battery telemetry.');
+      }
+    }
+    refresh();
+    setInterval(refresh, 1500);
+  </script>
+</body>
+</html>
 )rawliteral";
 
 extern const char INDEX_HTML[] PROGMEM = R"rawliteral(
@@ -87,7 +294,7 @@ extern const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>BMS Dashboard</title>
+  <title>BMS</title>
   <style>
     __UI_SHARED_CSS__
     body{__UI_THEME_BASE_VARS__}
@@ -111,19 +318,32 @@ extern const char INDEX_HTML[] PROGMEM = R"rawliteral(
     .row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
     .grid-cells{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-top:12px}
     .cell{padding:10px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
-    .cell.low{background:var(--cell-low-bg);border-color:var(--bad)}
-    .cell.high{background:var(--cell-high-bg);border-color:var(--ok)}
+    .cell.good{border-color:var(--ok)}
+    .cell.warn{border-color:var(--warn)}
+    .cell.bad{border-color:var(--bad)}
     .cell .a{color:var(--muted);font-size:12px}
     .cell .v{font-weight:700;margin-top:6px}
+    .cell .cell-delta{color:var(--muted);font-size:11px;margin-top:4px}
+    .tech summary{cursor:pointer;font-weight:700}.tech[open] summary{margin-bottom:12px}
     .bar{height:10px;background:var(--panel);border:1px solid var(--line);border-radius:999px;overflow:hidden}
     .fill{height:100%;background:var(--fill-mid)}
     .fill.low{background:var(--fill-low)}
     .fill.mid{background:var(--fill-mid)}
     .fill.high{background:var(--fill-high)}
+    .overview-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+    .overview-tile{min-width:0;padding:12px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
+    .overview-status{font-size:24px;font-weight:700;margin-top:4px}
+    .overview-values{display:flex;gap:8px 14px;flex-wrap:wrap;margin-top:8px}
+    .overview-value{font-size:16px}.overview-value strong{font-size:18px}
+    .overview-sub{color:var(--muted);font-size:12px;margin-top:7px}
+    .soc-line{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-top:5px}
+    .soc-number{font-size:22px;font-weight:700}.soc-remaining{font-size:13px;color:var(--muted)}
+    .temp-list{display:flex;gap:6px 12px;flex-wrap:wrap;margin-top:8px;font-size:13px}
+    .temp-raw{margin-top:6px;font-size:12px;color:var(--muted);overflow-wrap:anywhere}
     @media (max-width:1100px){.grid-cells{grid-template-columns:repeat(3,minmax(0,1fr))}}
     @media (max-width:900px){.half{grid-column:span 12}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-cells{grid-template-columns:repeat(5,minmax(0,1fr))}}
     @media (max-width:650px){.grid-cells{grid-template-columns:repeat(3,minmax(0,1fr))}}
-    @media (max-width:560px){.hero{flex-direction:column;align-items:flex-start}.hero-actions{justify-content:flex-start}.stats{grid-template-columns:1fr}}
+    @media (max-width:560px){.hero{flex-direction:column;align-items:flex-start}.hero-actions{justify-content:flex-start}.stats{grid-template-columns:1fr}.overview-grid{grid-template-columns:1fr}}
   </style>
 </head>
 <body>
@@ -131,10 +351,10 @@ extern const char INDEX_HTML[] PROGMEM = R"rawliteral(
     <div class="hero">
       <div>
         <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-          <h1>BMS Dashboard</h1>
+          <h1>BMS</h1>
           <div class="pill" id="pollState">loading</div>
         </div>
-        <div class="sub">Vision V-LFP48100</div>
+        <div class="sub">__BMS_MODEL_LABEL__</div>
       </div>
       <div class="hero-actions">
         __TOP_ACTION__
@@ -146,55 +366,60 @@ extern const char INDEX_HTML[] PROGMEM = R"rawliteral(
         <div class="stats">
           <div class="stat"><div class="label">Wi-Fi</div><div class="value" id="wifiState">-</div><div class="muted" id="wifiIp">-</div></div>
           <div class="stat"><div class="label">Uptime</div><div class="value" id="uptime">-</div><div class="muted" id="lastUpdate">-</div></div>
-          <div class="stat"><div class="label">Errors</div><div class="value" id="errors">-</div><div class="muted" id="canErrors">-</div><div class="muted" id="crc">-</div></div>
+          <div class="stat"><div class="label">BMS link</div><div class="value" id="bmsLink">-</div></div>
         </div>
       </div>
 
       <div class="card half">
-        <div class="row">
-          <div>
-            <div class="value" id="statusText" style="margin-right:30px">-</div>
+        <div class="overview-grid">
+          <div class="overview-tile">
+            <div class="label">Operating state</div>
+            <div class="overview-status" id="statusText">-</div>
+            <div class="overview-sub">Status: <strong id="statusSummary">-</strong></div>
           </div>
-          <div style="min-width:220px;flex:1">
-            <div class="label" style="text-align:right">SOC: <strong id="socText" style="color:var(--text)">-</strong></div>
+          <div class="overview-tile">
+            <div class="label">State of charge</div>
+            <div class="soc-line"><span class="soc-number" id="socText">-</span><span class="soc-remaining"><strong id="remainingAh">-</strong> Ah left</span></div>
             <div class="bar"><div class="fill" id="socBar" style="width:0%"></div></div>
-            <div class="label" style="text-align:right"><strong id="remainingAh" style="color:var(--text)">-</strong>Ah</div>
           </div>
-        </div>
-        <div class="row" style="margin-top:12px;font-size:1.5em;">
-          <div>
-            <span class="muted">Status:</span> <strong id="statusSummary">-</strong>
+          <div class="overview-tile">
+            <div class="label">Pack</div>
+            <div class="overview-values">
+              <div class="overview-value">Voltage <strong id="packV">-</strong></div>
+              <div class="overview-value">Current <strong id="currentA">-</strong></div>
+            </div>
           </div>
-        </div>
-        <div class="row" style="margin-top:12px;font-size:1.3em;">
-          <div><span class="muted">Voltage:</span> <strong id="packV">-</strong></div>
-          <div><span class="muted">Current:</span> <strong id="currentA">-</strong></div>
-        </div>
-        <div class="row" style="margin-top:12px">
-          <div><span class="muted">Health:</span> <strong id="healthText">-</strong></div>
-          <div><span class="muted">SOH:</span> <strong id="soh">-</strong></div>
-          <div><span class="muted">Cell count:</span> <strong id="cellCount">-</strong></div>
-        </div>
-        <div class="row" style="margin-top:12px">
-          Temp:
-          <div><span class="muted">PCB:</span> <strong id="pcbTemp">-</strong></div>
-          <div><span class="muted">min:</span> <strong id="tempMin">-</strong></div>
-          <div><span class="muted">max:</span> <strong id="tempMax">-</strong></div>
-          <div><span class="muted">avg:</span> <strong id="tempAvg">-</strong></div>
-        </div>
-        <div class="row" style="margin-top:8px">
-          <div><span class="muted">1:</span> <strong id="temp1">-</strong></div>
-          <div><span class="muted">2:</span> <strong id="temp2">-</strong></div>
-          <div><span class="muted">3:</span> <strong id="temp3">-</strong></div>
-          <div><span class="muted">4:</span> <strong id="temp4">-</strong></div>
-          <div><span class="muted">Raw:</span> <strong id="tempRaw">-</strong></div>
-        </div>
-        <div class="row" style="margin-top:8px">
-          Cell:
-          <div><span class="muted">min:</span> <strong id="cellMin">-</strong></div>
-          <div><span class="muted">avg:</span> <strong id="cellAvg">-</strong></div>
-          <div><span class="muted">max:</span> <strong id="cellMax">-</strong></div>
-          <div><span class="muted">Delta:</span> <strong id="cellDelta">-</strong></div>
+          <div class="overview-tile">
+            <div class="label">Health</div>
+            <div class="overview-values">
+              <div class="overview-value"><strong id="healthText">-</strong></div>
+              <div class="overview-value">SOH <strong id="soh">-</strong></div>
+              <div class="overview-value">Cells <strong id="cellCount">-</strong></div>
+            </div>
+          </div>
+          <div class="overview-tile">
+            <div class="label">Temperature</div>
+            <div class="temp-list">
+              <span>PCB <strong id="pcbTemp">-</strong></span>
+              <span>Min <strong id="tempMin">-</strong></span>
+              <span>Max <strong id="tempMax">-</strong></span>
+              <span>Avg <strong id="tempAvg">-</strong></span>
+            </div>
+            <div class="temp-list">
+              <span>1 <strong id="temp1">-</strong></span><span>2 <strong id="temp2">-</strong></span>
+              <span>3 <strong id="temp3">-</strong></span><span>4 <strong id="temp4">-</strong></span>
+            </div>
+            <div class="temp-raw">Raw: <strong id="tempRaw">-</strong></div>
+          </div>
+          <div class="overview-tile">
+            <div class="label">Cell voltage</div>
+            <div class="temp-list">
+              <span>Min <strong id="cellMin">-</strong></span>
+              <span>Avg <strong id="cellAvg">-</strong></span>
+              <span>Max <strong id="cellMax">-</strong></span>
+              <span>Delta <strong id="cellDelta">-</strong></span>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -204,23 +429,32 @@ extern const char INDEX_HTML[] PROGMEM = R"rawliteral(
       </div>
 
     </div>
+    __BMS_TECHNICAL__
   </div>
   __BUILD_BADGE__
   <script>
 __UI_SHARED_JS__
-    function renderCells(data, minV, maxV) {
+    function renderCells(data, packVoltage) {
       const grid = byId('cellGrid');
       grid.innerHTML = '';
-      const cellSlots = extractCellSlots(data);
+      const cellSlots = extractCellSlots(data).filter((slot) => slot.v != null && slot.v > 0);
+      if (!cellSlots.length) return;
+      const totalVoltage = Number.isFinite(packVoltage) && packVoltage > 0
+        ? packVoltage
+        : cellSlots.reduce((sum, slot) => sum + slot.v, 0);
+      const average = totalVoltage / cellSlots.length;
+      const maxDiff = Math.max(1, ...cellSlots.map((slot) => Math.abs(Math.round((slot.v - average) * 1000))));
+      setCellGridColumns(grid, cellSlots.length);
       cellSlots.forEach((slot) => {
-        if (slot.v == null || slot.v <= 0) return;
         const v = Number(slot.v).toFixed(3);
         const el = document.createElement('div');
         el.className = 'cell';
-        if (Math.abs(slot.v - minV) < 0.0005) el.classList.add('low');
-        if (Math.abs(slot.v - maxV) < 0.0005) el.classList.add('high');
+        const { deviation, tone } = cellDeviation(slot.v, average, maxDiff);
+        if (tone) el.classList.add(tone);
+        const delta = (deviation > 0 ? '+' : '') + deviation + ' mV';
         el.innerHTML = '<div class="a">Cell ' + slot.index + '</div>' +
-                       '<div class="v">' + v + ' V</div>';
+                       '<div class="v">' + v + ' V</div>' +
+                       '<div class="cell-delta">' + delta + '</div>';
         grid.appendChild(el);
       });
     }
@@ -234,9 +468,6 @@ __UI_SHARED_JS__
         const temperatures = data.temperatures || {};
         const limits = data.limits || {};
         const cells = data.cells || {};
-        const diagnostics = data.diagnostics || {};
-        const debug = diagnostics.debug || {};
-        const crc = diagnostics.crc || {};
         setText('pollState', 'live');
         byId('pollState').className = 'pill live';
         setText('wifiState', system.wifi.connected ? 'connected' : 'disconnected');
@@ -244,16 +475,10 @@ __UI_SHARED_JS__
         setText('wifiIp', 'IP: ' + system.wifi.ip);
         setText('uptime', formatUptime(system.uptime_ms / 1000));
         setText('lastUpdate', system.last_update_ms ? ('last update: ' + Math.floor((system.uptime_ms - system.last_update_ms) / 1000) + ' s ago') : 'no data yet');
-        setText('errors', 'BMS ' + system.errors);
-        if (debug.can_started) {
-          setText('canErrors', 'CAN ' + (debug.can_tx_fail ?? 0) + '/' + (debug.can_tx_error_counter ?? 0));
-        } else {
-          setText('canErrors', '');
-        }
-        setText('crc', 'CRC rx ' + hex16(crc.received || 0) + ' / calc ' + hex16(crc.calculated || 0));
         const s = badgeForOnline(status.online);
+        setText('bmsLink', s.text);
         setText('statusText', s.text);
-        byId('statusText').className = 'value ' + s.cls;
+        byId('statusText').className = 'overview-status ' + s.cls;
         setText('statusSummary', status.text || '-');
         setText('healthText', status.health_text || '-');
         setText('packV', fmt(pack.voltage_v || 0, 2) + ' V');
@@ -283,7 +508,7 @@ __UI_SHARED_JS__
         byId('socBar').style.width = soc + '%';
         byId('socBar').className = 'fill ' + (soc < 20 ? 'low' : soc < 80 ? 'mid' : 'high');
         setText('socText', soc + '%');
-        renderCells(data, Number(cells.min_v || 0), Number(cells.max_v || 0));
+        renderCells(data, Number(pack.voltage_v || 0));
       } catch (e) {
         setText('pollState', 'offline');
         byId('pollState').className = 'pill offline';
@@ -296,160 +521,187 @@ __UI_SHARED_JS__
 </html>
 )rawliteral";
 
-extern const char DIAG_HTML[] PROGMEM = R"rawliteral(
-<html><head><meta charset='utf-8'>__REFRESH_META__
-<meta name='viewport' content='width=device-width, initial-scale=1'>
-<style>
-  __UI_SHARED_CSS__
-  body{__UI_THEME_BASE_VARS__padding:18px}
-  __CUSTOM_CSS__
-  #clickable{cursor:pointer;margin-bottom:.5em}
-  .wrap{max-width:1100px;margin:0 auto;padding-bottom:72px}
-  .hero{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:18px;padding-bottom:14px;border-bottom:1px solid rgba(255,255,255,.08)}
-  h1{margin:0;font-size:30px}
-  .card{margin:0 0 16px 0;padding:16px}
-  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px;}
-  .cell{padding:10px;border-radius:12px;background:var(--panel2);border:1px solid var(--line);}
-  .reg-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(9.5em,1fr));gap:12px;margin-top:12px}
-  .can-grid{grid-template-columns:repeat(auto-fill,minmax(18.5em,1fr))}
-  .reg-card,.can-card{padding:12px;border-radius:14px;background:var(--panel2);border:1px solid var(--line);display:flex;flex-direction:column;gap:4px;position:relative;overflow:hidden}
-  .reg-card::before,.can-card::before{content:'';position:absolute;inset:0 0 auto 0;height:3px;background:transparent}
-  .reg-card-pack::before,.can-card-pack::before{background:linear-gradient(90deg,#4a7bb8,#cfe7ff)}
-  .reg-card-cell::before,.can-card-cell::before{background:linear-gradient(90deg,#2c7a68,#80cbc4)}
-  .reg-card-temp::before,.can-card-temp::before{background:linear-gradient(90deg,#8a6fbf,#d8c8ff)}
-  .reg-card-metric::before,.can-card-metric::before{background:linear-gradient(90deg,#666,#d0d0d0)}
-  .reg-card-activity::before,.can-card-activity::before{background:linear-gradient(90deg,#2c7a68,#80cbc4)}
-  .reg-card-status::before,.can-card-status::before{background:linear-gradient(90deg,#2c7a68,#80cbc4)}
-  .reg-card-config::before,.can-card-config::before{background:linear-gradient(90deg,#8b5e3c,#ffd3a6)}
-  .reg-card-meta::before,.reg-card-unknown::before,.can-card-meta::before,.can-card-unknown::before{background:linear-gradient(90deg,#555,#d0d0d0)}
-  .reg-card-pack,.can-card-pack{box-shadow:inset 0 0 0 1px rgba(207,231,255,.08)}
-  .reg-card-cell,.can-card-cell{box-shadow:inset 0 0 0 1px rgba(128,203,196,.08)}
-  .reg-card-temp,.can-card-temp{box-shadow:inset 0 0 0 1px rgba(255,230,173,.08)}
-  .reg-card-metric,.can-card-metric{box-shadow:inset 0 0 0 1px rgba(208,208,208,.08)}
-  .reg-card-activity,.reg-card-status,.can-card-activity,.can-card-status{box-shadow:inset 0 0 0 1px rgba(128,203,196,.08)}
-  .reg-card-config,.can-card-config{box-shadow:inset 0 0 0 1px rgba(255,211,166,.08)}
-  .reg-card-meta,.reg-card-unknown,.can-card-meta,.can-card-unknown{box-shadow:inset 0 0 0 1px rgba(208,208,208,.08)}
-  .reg-line{line-height:1.35}
-  .can-row{display:flex;justify-content:space-between;gap:12px;align-items:baseline;line-height:1.35;margin-top:4px}
-  .can-k{color:var(--muted);font-size:12px;white-space:nowrap}
-  .can-v{font-size:12px;text-align:right;word-break:break-word}
-  .reg-code,.reg-dec{word-break:break-word}
-  .reg-code{font-family:monospace;color:var(--muted);font-size:12px}
-  .reg-name{font-size:14px;font-weight:700;margin:2px 0 1px;color:var(--text)}
-  .reg-dec{font-size:12px;color:var(--muted);margin-top:auto}
-  .flag-group{margin-top:8px;padding:10px;border:1px solid var(--line);border-radius:10px;background:#151515;}
-  .flag-title{color:var(--muted);font-size:11px;letter-spacing:.05em;text-transform:uppercase;margin-bottom:6px;}
-  .tag{display:inline-block;margin:0 6px 6px 0;padding:4px 8px;border-radius:999px;font-size:12px;border:1px solid transparent;}
-  .tag-muted{background:#202020;color:var(--muted);border-color:var(--line);}
-  .tag-status{background:#1f2b3f;color:#dbe8ff;border-color:#35537a;}
-  .tag-warn{background:#3d3415;color:#fff2ba;border-color:#7f6a20;}
-  .tag-protect{background:#3c1818;color:#ffd0d0;border-color:#7f2e2e;}
-  .soft{color:var(--muted);}
-  .log-wrap{margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:12px;background:rgba(20,20,20,.78);backdrop-filter:blur(6px);font-family:Consolas,Monaco,'Courier New',monospace;font-size:12px;line-height:1.45;height:360px;min-height:220px;max-height:75vh;resize:vertical;box-sizing:border-box}
-  .log-wrap.live{overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable}
-  .log-wrap.paused{overflow:auto}
-  .log-head{display:flex;flex-direction:column;gap:10px}
-  .log-head h2{margin:0}
-  .log-controls{display:flex;flex-direction:column;align-items:stretch;gap:8px;min-width:0}
-  .log-control-row{display:flex;align-items:center;justify-content:flex-start;gap:8px;flex-wrap:wrap;min-width:0}
-  #logLiveState{min-width:11ch;text-align:center;justify-content:center;display:inline-flex}
-  .log-line{display:flex;gap:10px;align-items:flex-start;padding:5px .3em;border-bottom:1px solid rgba(255,255,255,0.05);word-break:break-word}
-  .log-line[hidden]{display:none !important}
-  .log-line:last-child{border-bottom:0}
-  .log-time{flex:0 0 auto;min-width:18ch;color:var(--muted);font-size:11px;letter-spacing:.02em}
-  .log-tag{flex:0 0 auto;min-width:58px;text-align:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.04em;border:1px solid transparent}
-  .log-kind{flex:0 0 auto;min-width:72px;text-align:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.04em;border:1px solid transparent;color:#fff;background:rgba(42,42,42,.48)}
-  .log-msg{flex:1 1 auto;white-space:pre-wrap;color:var(--text)}
-  .log-tag-bms{background:rgba(24,48,71,.78);color:#cfe7ff;border-color:rgba(49,101,144,.8)}
-  .log-tag-can{background:rgba(23,57,47,.78);color:#c7f5e2;border-color:rgba(44,122,104,.8)}
-  .log-tag-cfg{background:rgba(51,43,23,.78);color:#ffe6ad;border-color:rgba(129,101,32,.8)}
-  .log-tag-boot{background:rgba(47,35,62,.78);color:#eadcff;border-color:rgba(110,90,143,.8)}
-  .log-tag-wifi{background:rgba(20,47,45,.78);color:#c8f0ec;border-color:rgba(42,115,111,.8)}
-  .log-tag-http{background:rgba(38,38,38,.78);color:#e4e4e4;border-color:rgba(85,85,85,.8)}
-  .log-tag-ota{background:rgba(59,31,42,.78);color:#ffd7e5;border-color:rgba(138,66,95,.8)}
-  .log-tag-ap{background:rgba(43,42,22,.78);color:#f4efb0;border-color:rgba(119,113,46,.8)}
-  .log-tag-stat{background:rgba(29,45,29,.78);color:#d7f0d7;border-color:rgba(79,123,79,.8)}
-  .log-tag-debug{background:rgba(32,32,32,.78);color:#d2d2d2;border-color:rgba(85,85,85,.8)}
-  .log-tag-gen{background:rgba(38,38,38,.78);color:#dcdcdc;border-color:rgba(85,85,85,.8)}
-  .log-kind-info{background:rgba(52,52,52,.48);border-color:rgba(102,102,102,.8)}
-  .log-kind-warning{background:rgba(122,90,23,.48);border-color:rgba(184,139,43,.8)}
-  .log-kind-fail{background:rgba(122,47,29,.48);border-color:rgba(192,90,62,.8)}
-  .log-kind-error{background:rgba(122,31,40,.48);border-color:rgba(184,71,85,.8)}
-  .log-kind-rx{background:rgba(31,79,120,.48);border-color:rgba(74,143,208,.8)}
-  .log-kind-tx{background:rgba(111,45,92,.48);border-color:rgba(179,90,154,.8)}
-  .log-btn{appearance:none;border:1px solid var(--line);background:var(--panel2);color:var(--text);padding:6px 12px;border-radius:999px;font:inherit;font-size:12px;cursor:pointer}
-  .log-btn:hover{border-color:var(--accent)}
-  .log-filter{appearance:none;border:1px solid var(--line);background:rgba(34,34,34,.86);color:var(--muted);padding:5px 10px;border-radius:999px;font:inherit;font-size:11px;cursor:pointer;white-space:nowrap;flex:0 0 auto}
-  .log-filter.active{color:var(--text);box-shadow:inset 0 0 0 1px rgba(255,255,255,0.06)}
-  .log-filter-bms.active{background:#183047;border-color:#316590;color:#cfe7ff}
-  .log-filter-can.active{background:#17392f;border-color:#2c7a68;color:#c7f5e2}
-  .log-filter-stat.active{background:#1d2d1d;border-color:#4f7b4f;color:#d7f0d7}
-  .log-filter-cfg.active{background:#332b17;border-color:#816520;color:#ffe6ad}
-  .log-filter-boot.active{background:#2f233e;border-color:#6e5a8f;color:#eadcff}
-  .log-filter-wifi.active{background:#142f2d;border-color:#2a736f;color:#c8f0ec}
-  .log-filter-http.active{background:#262626;border-color:#555;color:#e4e4e4}
-  .log-filter-ota.active{background:#3b1f2a;border-color:#8a425f;color:#ffd7e5}
-  .log-filter-ap.active{background:#2b2a16;border-color:#77712e;color:#f4efb0}
-  .log-filter-dbg.active{background:#202020;border-color:#555;color:#d2d2d2}
-  .log-filter-gen.active{background:#262626;border-color:#555;color:#dcdcdc}
-  .log-filter-info.active{background:rgba(52,52,52,.78);border-color:rgba(102,102,102,.8);color:#fff}
-  .log-filter-warning.active{background:rgba(122,90,23,.78);border-color:rgba(184,139,43,.85);color:#fff2ba}
-  .log-filter-fail.active{background:rgba(122,47,29,.78);border-color:rgba(192,90,62,.85);color:#ffd0c2}
-  .log-filter-error.active{background:rgba(122,31,40,.78);border-color:rgba(184,71,85,.85);color:#ffd4d9}
-  .log-filter-rx.active{background:rgba(31,79,120,.78);border-color:rgba(74,143,208,.85);color:#d8efff}
-  .log-filter-tx.active{background:rgba(111,45,92,.78);border-color:rgba(179,90,154,.85);color:#f4d5eb}
-  .log-filter-toggle.active{background:#43381a;border-color:#8f7a33;color:#fff2ba}
-  .log-filter:hover{border-color:var(--accent)}
-  @media (max-width:560px){.hero{flex-direction:column;align-items:flex-start}}
-</style></head><body data-refresh-seconds='__REFRESH_SECONDS__'>
-  <div class='wrap'>
-  <div class='hero'>
-    <div>
-      <h1>Diagnostics</h1>
+extern const char INVERTER_HTML[] PROGMEM = R"rawliteral(
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Deye Inverter</title>
+  <style>
+    __UI_SHARED_CSS__
+    body{__UI_THEME_BASE_VARS__padding:18px}
+    __CUSTOM_CSS__
+    .wrap{max-width:1100px;margin:0 auto;padding-bottom:72px}
+    .hero{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:18px;padding-bottom:14px;border-bottom:1px solid rgba(255,255,255,.08)}
+    .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+    .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+    .stat{padding:12px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
+    .label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+    .value{font-size:20px;font-weight:700;margin-top:5px;overflow-wrap:anywhere}
+    .tech summary{cursor:pointer;font-weight:700}.tech[open] summary{margin-bottom:12px}
+    @media(max-width:700px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+    @media(max-width:500px){.hero{flex-direction:column;align-items:flex-start}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hero"><div><h1 style="margin:0">Deye Inverter</h1><div class="muted">CAN telemetry output</div></div>__TOP_ACTION__</div>
+    <div class="card">
+      <div class="stats">
+        <div class="stat"><div class="label">CAN output</div><div class="value" id="canState">-</div></div>
+        <div class="stat"><div class="label">BMS source</div><div class="value" id="bmsState">-</div></div>
+        <div class="stat"><div class="label">Pack voltage</div><div class="value" id="packVoltage">-</div></div>
+        <div class="stat"><div class="label">Current / SOC</div><div class="value" id="currentSoc">-</div></div>
+      </div>
+      <div id="message" class="muted" style="margin-top:12px">Loading inverter state…</div>
     </div>
-    __TOP_ACTION__
+    __INVERTER_TECHNICAL__
   </div>
-  <div class='card'>
-    <div id='clickable' class='soft'>Auto refresh: __REFRESH_STATE__ | click to __REFRESH_ACTION__</div>
-    <div>CPU temp: __CPU_TEMP__</div>
-    <div>Active ID: __ACTIVE_ID__ | Last tried: __LAST_TRIED__</div>
-    <div>Status: __ONLINE__ | Errors: __ERRORS__</div>
-    <div>Operating state: __OPERATING__</div>
-    <div>Health: <span class='__HEALTH_CLASS__'>__HEALTH_TEXT__</span></div>
-    <div>Status: __STATUS_HEX__ <span class='muted'>(__STATUS_TEXT__)</span></div>
-    <div>Warning: __WARNING_HEX__ <span class='muted'>(__WARNING_TEXT__)</span></div>
-    <div>Protect: __PROTECT_HEX__ <span class='muted'>(__PROTECT_TEXT__)</span></div>
-    <div>0x001A: __CYCLES__</div>
-    <div>Cell count: __CELL_COUNT__</div>
-    <div>Temp sensors: __DEBUG_TEMP_SENSOR_COUNT__ | Raw: <span class='muted'>__DEBUG_TEMP_SENSORS__</span></div>
-    <div>CRC rx: __CRC_RX__ | CRC calc: __CRC_CALC__</div>
-  </div>
-  <div class='card' style='margin-top:16px'>
-    <h2 style="margin:0">Debug</h2>
-    <div>Polls: __DEBUG_POLL_COUNT__ | Success: __DEBUG_SUCCESS_COUNT__ | Fail: __DEBUG_FAIL_COUNT__</div>
-    <div>Last fail: <span class='tag tag-muted'>__DEBUG_LAST_FAIL__</span></div>
-    <div>Last poll: __DEBUG_LAST_POLL_MS__ ms | Last frame len: __DEBUG_LAST_FRAME_LEN__</div>
-  </div>
-  __DIAG_BLOCKS__
-</div>
-__BUILD_BADGE__
-<script>
-  const refreshSeconds = Number(document.body.dataset.refreshSeconds || 0);
-  const toggleRefresh = () => {
-    const url = new URL(window.location.href);
-    if (refreshSeconds > 0) {
-      url.searchParams.delete('upd');
-    } else {
-      url.searchParams.set('upd', '1');
+  __BUILD_BADGE__
+  <script>
+    const byId = (id) => document.getElementById(id);
+    const setText = (id, value) => { byId(id).textContent = value; };
+    async function refresh() {
+      try {
+        const response = await fetch('/json', {cache: 'no-store'});
+        const data = await response.json();
+        const system = data.system || {}, debug = (data.diagnostics || {}).debug || {}, pack = data.pack || {};
+        const enabled = !!debug.can_started;
+        const online = !!(data.status && data.status.online);
+        setText('canState', enabled ? (debug.can_state || 'started') : 'disabled');
+        setText('bmsState', online ? 'online' : 'offline');
+        setText('packVoltage', online ? Number(pack.voltage_v || 0).toFixed(2) + ' V' : '-');
+        setText('currentSoc', online ? Number(pack.current_a || 0).toFixed(2) + ' A / ' + (pack.soc_pct ?? '-') + '%' : '-');
+        setText('message', !enabled ? 'CAN output is disabled or failed to start.' : online ? 'Deye CAN output is active and uses wired BMS telemetry.' : 'CAN output is enabled; waiting for wired BMS telemetry.');
+      } catch (error) { setText('message', 'Could not read inverter state.'); }
     }
-    window.location.href = url.toString();
-  };
-  document.getElementById('clickable').addEventListener('click', (event) => {
-    if (event.target.closest('a, button, input, textarea, select, label')) return;
-    toggleRefresh();
-  });
-</script>
-</body></html>
+    refresh(); setInterval(refresh, 1500);
+  </script>
+</body>
+</html>
+)rawliteral";
+
+extern const char BALANCER_HTML[] PROGMEM = R"rawliteral(
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DALY Active Balancer</title>
+  <style>
+    __UI_SHARED_CSS__
+    body{__UI_THEME_BASE_VARS__padding:18px}
+    __CUSTOM_CSS__
+    .wrap{max-width:1100px;margin:0 auto;padding-bottom:72px}
+    .hero{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:18px;padding-bottom:14px;border-bottom:1px solid rgba(255,255,255,.08)}
+    .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+    .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+    .stat{padding:12px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
+    .label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+    .value{font-size:20px;font-weight:700;margin-top:5px;overflow-wrap:anywhere}
+    .grid-cells{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-top:12px}
+    .cell{padding:10px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
+    .cell.good{border-color:var(--ok)} .cell.warn{border-color:var(--warn)} .cell.bad{border-color:var(--bad)}
+    .cell-name{color:var(--muted);font-size:12px}.cell-voltage{font-weight:700;margin-top:5px}
+    .cell-delta{color:var(--muted);font-size:11px;margin-top:4px}
+    .tech summary{cursor:pointer;font-weight:700}.tech[open] summary{margin-bottom:12px}
+    @media(max-width:700px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-cells{grid-template-columns:repeat(3,minmax(0,1fr))}}
+    @media(max-width:500px){.hero{flex-direction:column;align-items:flex-start}.grid-cells{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hero">
+      <div><h1 style="margin:0">DALY Active Balancer</h1><div class="muted">Separate Bluetooth telemetry</div></div>
+      __TOP_ACTION__
+    </div>
+    <div class="card">
+      <div class="stats">
+        <div class="stat"><div class="label">Monitor</div><div class="value" id="monitorState">-</div></div>
+        <div class="stat"><div class="label">BLE device</div><div class="value" id="deviceAddress">-</div></div>
+        <div class="stat"><div class="label">Cell delta</div><div class="value" id="cellDelta">-</div></div>
+        <div class="stat"><div class="label">Cell data age</div><div class="value" id="dataAge">-</div></div>
+      </div>
+      <div id="message" class="muted" style="margin-top:12px">Waiting for data…</div>
+    </div>
+    <div class="card">
+      <div class="stats">
+        <div class="stat"><div class="label">Minimum cell</div><div class="value" id="minCell">-</div></div>
+        <div class="stat"><div class="label">Maximum cell</div><div class="value" id="maxCell">-</div></div>
+        <div class="stat"><div class="label">Cells</div><div class="value" id="cellCount">-</div></div>
+      </div>
+      <div class="grid-cells" id="cellGrid"></div>
+    </div>
+    __BALANCER_TECHNICAL__
+  </div>
+  __BUILD_BADGE__
+  <script>
+__UI_SHARED_JS__
+    function render(data) {
+      setText('monitorState', (data.enabled ? '' : 'off · ') + (data.state || 'unknown'));
+      setText('deviceAddress', data.address || 'No device selected');
+      setText('balanceRaw', data.balance_raw_valid ? data.balance_raw_hex : 'No 0x97 response yet');
+      setText('balanceAge', data.balance_raw_valid ? Math.floor(data.balance_age_ms / 1000) + ' s' : '-');
+      const lastCommand = Number(data.last_response_command || 0);
+      const frameMask = Number(data.cell_frame_mask || 0);
+      const receivedFrames = [0, 1, 2, 3, 4].filter((index) => frameMask & (1 << index)).map((index) => index + 1).join(',') || 'none';
+      setText('rxDiagnostics', 'Valid BLE frames: ' + Number(data.response_count || 0) + ' · Last command: ' + (lastCommand ? '0x' + lastCommand.toString(16).toUpperCase().padStart(2, '0') : 'none') + ' · Cell frame numbers this cycle: ' + receivedFrames);
+      const grid = byId('cellGrid');
+      grid.replaceChildren();
+      if (!data.cells_valid || !Array.isArray(data.cells_mv) || data.cells_mv.length === 0) {
+        setText('message', data.enabled ? 'Connected monitor is waiting for cell-voltage frames.' : 'Balancer monitor is disabled in Settings.');
+        setText('cellCount', '0');
+        setText('cellDelta', '-');
+        setText('minCell', '-');
+        setText('maxCell', '-');
+        setText('dataAge', '-');
+        return;
+      }
+      const cells = data.cells_mv.map(Number);
+      const min = Math.min(...cells);
+      const max = Math.max(...cells);
+      setText('message', data.connected ? 'Read-only DALY BLE telemetry' : 'Showing last readings; connection is currently down.');
+      setText('cellCount', String(cells.length));
+      setText('cellDelta', (Number(data.delta_mv || max - min)) + ' mV');
+      setText('minCell', (min / 1000).toFixed(3) + ' V');
+      setText('maxCell', (max / 1000).toFixed(3) + ' V');
+      setText('dataAge', Math.floor(Number(data.cell_age_ms || 0) / 1000) + ' s');
+      const volts = cells.map((mv) => mv / 1000);
+      const average = volts.reduce((sum, value) => sum + value, 0) / volts.length;
+      const maxDiff = Math.max(1, ...volts.map((value) => Math.abs(Math.round((value - average) * 1000))));
+      setCellGridColumns(grid, cells.length);
+      cells.forEach((mv, index) => {
+        const cell = document.createElement('div');
+        cell.className = 'cell';
+        const { deviation, tone } = cellDeviation(mv / 1000, average, maxDiff);
+        if (tone) cell.classList.add(tone);
+        const name = document.createElement('div');
+        name.className = 'cell-name';
+        name.textContent = 'Cell ' + (index + 1);
+        const voltage = document.createElement('div');
+        voltage.className = 'cell-voltage';
+        voltage.textContent = (mv / 1000).toFixed(3) + ' V';
+        const delta = document.createElement('div');
+        delta.className = 'cell-delta';
+        delta.textContent = (deviation > 0 ? '+' : '') + deviation + ' mV';
+        cell.append(name, voltage, delta);
+        grid.append(cell);
+      });
+    }
+    async function refresh() {
+      try {
+        const response = await fetch('/daly/data', {cache: 'no-store'});
+        render(await response.json());
+      } catch (error) {
+        setText('monitorState', 'web API offline');
+      }
+    }
+    refresh();
+    setInterval(refresh, 1500);
+  </script>
+</body>
+</html>
 )rawliteral";
 
 extern const char LOG_HTML[] PROGMEM = R"rawliteral(
@@ -943,8 +1195,20 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
   <meta name='viewport' content='width=device-width, initial-scale=1'>
   <title>BMS Setup</title>
   <style>
-    __UI_SHARED_CSS__
-    body{__UI_THEME_BASE_VARS__padding:18px}
+    :root{
+      --bg:#121212;--text:#f2f2f2;--muted:#a8a8a8;--ok:#4caf50;--warn:#ffb74d;--bad:#ef5350;
+      --accent:#557700;--accent-text:#b5d36b;--panel:#1d1d1d;--panel2:#262626;--line:#353535;
+      --cell-low-bg:#181818;--cell-high-bg:#262626;--fill-low:#6e6e6e;--fill-mid:#9c9c9c;--fill-high:#d0d0d0;
+    }
+    *{box-sizing:border-box}
+    body{margin:0;padding:18px;font-family:Arial,Helvetica,sans-serif;background:var(--bg);color:var(--text)}
+    a{color:var(--accent-text);text-decoration:none}
+    .top-nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
+    .top-nav a,.top-nav .active{display:inline-flex;align-items:center;padding:6px 12px;border-radius:999px;border:1px solid var(--line);background:var(--panel2);color:var(--text);font-size:13px;line-height:1.2;white-space:nowrap}
+    .top-nav a:hover{border-color:var(--accent)}
+    .top-nav .active{border-color:var(--accent);background:rgba(85,119,0,.18);color:var(--accent-text);pointer-events:none;cursor:default}
+    .card{background:var(--panel);border:1px solid var(--line);border-radius:12px}
+    .build-badge{position:fixed;right:12px;bottom:12px;z-index:30;padding:5px 10px;border-radius:999px;border:1px solid var(--line);background:rgba(22,22,22,.9);color:var(--muted);font:600 11px/1.2 Consolas,Monaco,'Courier New',monospace}
     __CUSTOM_CSS__
     .wrap{max-width:1100px;margin:0 auto;padding-bottom:72px}
     .hero{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:18px}
@@ -954,7 +1218,15 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
     .banner{margin-bottom:16px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:rgba(255,255,255,0.03)}
     .grid{display:grid;grid-template-columns:repeat(12,1fr);gap:14px}
     .section{grid-column:span 12;padding:16px;border:1px solid var(--line);border-radius:16px;background:rgba(255,255,255,0.02)}
-    .section-title{margin:0 0 14px 0;font-size:14px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+    .section-title{margin:0 0 14px 0;font-size:14px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent-text)}
+    .settings-group{padding:0;overflow:hidden}
+    .settings-group>summary{list-style:none;display:flex;align-items:center;gap:12px;padding:16px 18px;color:var(--accent-text);font-size:14px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;cursor:pointer;user-select:none;background:rgba(255,255,255,.025)}
+    .settings-group>summary::-webkit-details-marker{display:none}
+    .settings-group>summary::after{content:'+';margin-left:auto;color:var(--muted);font-size:20px;font-weight:400;line-height:1}
+    .settings-group[open]>summary::after{content:'−'}
+    .settings-group[open]>summary{border-bottom:1px solid var(--line)}
+    .settings-body{padding:16px}
+    .settings-subtitle{margin:18px 0 12px;color:var(--muted);font-size:12px;letter-spacing:.08em;text-transform:uppercase}
     .section-grid{display:grid;grid-template-columns:repeat(12,1fr);gap:14px}
     .field{grid-column:span 6;display:flex;flex-direction:column;gap:8px}
     .field.third{grid-column:span 4}
@@ -962,7 +1234,7 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
     .field.full{grid-column:span 12}
     .field.toggle{justify-content:flex-start}
     label{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
-    input[type=text],input[type=password],input[type=number],input[type=file],textarea{
+    input[type=text],input[type=password],input[type=number],input[type=file],select,textarea{
       width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--line);
       background:var(--panel2);color:var(--text);font:inherit;outline:none;
     }
@@ -973,7 +1245,7 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
     .firmware-row .upload-btn{white-space:nowrap}
     .actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:18px}
     .footer-actions{display:flex;gap:12px;flex-wrap:wrap;justify-content:flex-start;margin-top:18px}
-    .btn{appearance:none;border:1px solid var(--line);background:var(--accent);color:#0f1112;padding:12px 18px;border-radius:12px;font:inherit;font-weight:700;cursor:pointer}
+    .btn{appearance:none;border:1px solid var(--accent);background:var(--accent);color:#fff;padding:12px 18px;border-radius:12px;font:inherit;font-weight:700;cursor:pointer}
     .btn.secondary{background:transparent;color:var(--text)}
     .note{font-size:12px;color:var(--muted);margin-top:4px}
     @media (max-width:900px){.field,.field.third,.field.half{grid-column:span 12}}
@@ -993,8 +1265,9 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
     <form method='post' action='/save'>
       <div class='card'>
         <div class='grid'>
-          <section class='section'>
-            <h2 class='section-title'>WiFi</h2>
+          <details class='section settings-group'>
+            <summary>Wi-Fi</summary>
+            <div class='settings-body'>
             <div class='section-grid'>
               <div class='field third'>
                 <label for='wifi_ssid'>Wi-Fi SSID</label>
@@ -1013,10 +1286,59 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
                 </div>
               </div>
             </div>
-          </section>
+            </div>
+          </details>
 
-          <section class='section'>
-            <h2 class='section-title'>BMS</h2>
+          <details class='section settings-group'>
+            <summary>Security</summary>
+            <div class='settings-body'>
+            <div class='section-grid'>
+              <div class='field half'>
+                <label for='auth_password'>Admin password</label>
+                <input id='auth_password' name='auth_password' type='password' minlength='8' maxlength='64' autocomplete='new-password' placeholder='Leave blank to keep current'>
+                <label for='auth_password_confirm' style='margin-top:10px'>Confirm new password</label>
+                <input id='auth_password_confirm' name='auth_password_confirm' type='password' minlength='8' maxlength='64' autocomplete='new-password' placeholder='Enter the new password again'>
+                <div class='note'>Status: <strong>__AUTH_PASSWORD_STATE__</strong>. A password is required for requests from outside this local subnet.</div>
+                <div class='note'>The browser login name is admin. HTTP traffic is not encrypted; use a trusted network or VPN for remote access.</div>
+              </div>
+              <div class='field half'>
+                <label for='require_local_password'>Local network access</label>
+                <div class='check'>
+                  <input id='require_local_password' name='require_local_password' type='checkbox' __AUTH_LOCAL_CHECKED__>
+                  <label for='require_local_password' style='margin:0'>Require password on the local network too</label>
+                </div>
+                <div class='note'>If unchecked, clients in the ESP32's subnet can open the interface without a password.</div>
+              </div>
+              <div class='field full'>
+                <button class='btn secondary' type='submit' name='clear_auth_password' value='1' formnovalidate onclick='return confirm("Clear the stored admin password?")'>Reset admin password</button>
+                <div class='note'>Clearing the password blocks access from outside the local subnet.</div>
+              </div>
+            </div>
+            </div>
+          </details>
+
+          <details class='section settings-group'>
+            <summary>BMS</summary>
+            <div class='settings-body'>
+            <div class='section-grid'>
+              <div class='field full'>
+                <label for='bms_model'>BMS model</label>
+                <select id='bms_model' name='bms_model'>
+                  <option value='vision_modbus' __BMS_MODEL_VISION_SELECTED__>Vision V-LFP48100 · Modbus RTU</option>
+                  <option value='jkong' __BMS_MODEL_JKONG_SELECTED__>JKong</option>
+                  <option value='daly' __BMS_MODEL_DALY_SELECTED__>DALY BMS</option>
+                </select>
+                <div class='note'>Vision uses Modbus RTU. JKong and DALY support both Bluetooth and wired modes.</div>
+              </div>
+              <div id='bms-transport-field' class='field full' hidden>
+                <label for='bms_transport'>Connection</label>
+                <select id='bms_transport' name='bms_transport'>
+                  <option value='bluetooth' __BMS_TRANSPORT_BLUETOOTH_SELECTED__>Bluetooth</option>
+                  <option value='wired' __BMS_TRANSPORT_WIRED_SELECTED__>Wired UART / RS485</option>
+                </select>
+              </div>
+            </div>
+            <div id='bms-wired-common' hidden>
             <div class='section-grid'>
               <div class='field third'>
                 <label for='bms_de_pin'>BMS DE pin</label>
@@ -1031,10 +1353,9 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
                 <input id='bms_tx_pin' name='bms_tx_pin' type='number' min='0' max='39' value='__BMS_TX_PIN__'>
               </div>
             </div>
-          </section>
-
-          <section class='section'>
-            <h2 class='section-title'>BMS ID</h2>
+            </div>
+            <div id='bms-vision-options' hidden>
+            <h3 class='settings-subtitle'>Vision Modbus address range</h3>
             <div class='section-grid'>
               <div class='field third'>
                 <label for='preferred_bms_id'>Preferred BMS ID</label>
@@ -1049,10 +1370,73 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
                 <input id='bms_id_max' name='bms_id_max' type='number' min='1' max='16' value='__BMS_ID_MAX__'>
               </div>
             </div>
-          </section>
+            </div>
+            <div id='bms-jkong-options' hidden>
+              <h3 class='settings-subtitle'>JKong</h3>
+              <div class='note'>Bluetooth uses JK02 BLE telemetry. Wired mode requires the JK BMS RS485 Modbus V1.0 protocol, 115200 8N1.</div>
+              <div id='jk-wired-options' class='section-grid' hidden>
+                <div class='field third'>
+                  <label for='jk_bms_address'>JKong device address</label>
+                  <input id='jk_bms_address' name='jk_bms_address' type='number' min='1' max='247' value='__JK_BMS_ADDRESS__'>
+                </div>
+              </div>
+            </div>
+            <div id='bms-daly-options' hidden>
+              <h3 class='settings-subtitle'>DALY BMS</h3>
+              <div class='note'>Bluetooth uses DALY BLE. Wired mode uses the DALY A5 UART protocol at 9600 8N1. The active balancer remains a separate BLE device.</div>
+            </div>
+            <div id='bms-ble-picker' hidden>
+              <div class='note'>Selected BMS: <strong id='bms-ble-selected'>__BMS_BLE_SELECTED__</strong></div>
+              <div class='firmware-row' style='margin-top:10px'>
+                <button class='btn secondary' id='bms-ble-scan' type='button'>Scan for BMS</button>
+                <span class='note' id='bms-ble-scan-status'>Scan starts only when requested.</span>
+              </div>
+              <div id='bms-ble-devices' style='display:grid;gap:8px;margin-top:12px'></div>
+            </div>
+            </div>
+          </details>
 
-          <section class='section'>
-            <h2 class='section-title'>CAN</h2>
+          <details class='section settings-group'>
+            <summary>Balancer</summary>
+            <div class='settings-body'>
+            <div class='field full' style='margin-bottom:12px'>
+              <label for='balancer_model'>Balancer model</label>
+              <select id='balancer_model' name='balancer_model'>
+                <option value='daly_ble' __BALANCER_MODEL_DALY_SELECTED__>DALY Active Balancer · Bluetooth</option>
+              </select>
+            </div>
+            <div id='balancer-daly-options'>
+            <div class='section-grid'>
+              <div class='field full'>
+                <div class='check'>
+                  <input id='enable_daly_ble' name='enable_daly_ble' type='checkbox' __ENABLE_DALY_BT_CHECKED__>
+                  <label for='enable_daly_ble' style='margin:0'>Enable separate DALY Bluetooth monitor</label>
+                </div>
+                <div class='note' style='margin-top:6px'>This controls only the active balancer, independently from the wired BMS.</div>
+                <div class='note'>BMS and balancer BLE links can run at the same time. Starting a scan briefly pauses both monitors while nearby devices are discovered.</div>
+                <div class='note'>Selected device: <strong id='daly-ble-selected'>__DALY_BLE_SELECTED__</strong></div>
+                <div class='firmware-row' style='margin-top:10px'>
+                  <button class='btn secondary' id='daly-ble-scan' type='button'>Scan for devices</button>
+                  <span class='note' id='daly-ble-scan-status'>Scan starts only when requested.</span>
+                </div>
+                <div id='daly-ble-devices' style='display:grid;gap:8px;margin-top:12px'></div>
+                <div class='note' style='margin-top:10px'>Save settings to apply the enable switch. Device selection is saved immediately.</div>
+              </div>
+            </div>
+            </div>
+            </div>
+          </details>
+
+          <details class='section settings-group'>
+            <summary>Inverter</summary>
+            <div class='settings-body'>
+            <div class='field full' style='margin-bottom:12px'>
+              <label for='inverter_model'>Inverter model</label>
+              <select id='inverter_model' name='inverter_model'>
+                <option value='deye_can' __INVERTER_MODEL_DEYE_SELECTED__>Deye · CAN</option>
+              </select>
+            </div>
+            <div id='inverter-deye-options'>
             <div class='section-grid'>
               <div class='field third toggle'>
                 <label for='enable_deye_can'>Enable Deye CAN</label>
@@ -1070,20 +1454,29 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
                 <input id='can_tx_pin' name='can_tx_pin' type='number' min='0' max='39' value='__CAN_TX_PIN__'>
               </div>
             </div>
-          </section>
+            </div>
+            </div>
+          </details>
 
-          <section class='section'>
-            <h2 class='section-title'>CSS</h2>
+          <details class='section settings-group'>
+            <summary>System</summary>
+            <div class='settings-body'>
             <div class='section-grid'>
               <div class='field full'>
                 <label for='custom_css'>Custom CSS</label>
                 <textarea id='custom_css' name='custom_css' placeholder='Add extra CSS rules here...'>__CUSTOM_CSS_TEXT__</textarea>
               </div>
             </div>
-          </section>
+            <div class='footer-actions'>
+              <button class='btn secondary' type='submit' formaction='/reboot' formmethod='post'>Reboot</button>
+              <button class='btn secondary' type='submit' formaction='/reset' formmethod='post'>Reset config</button>
+            </div>
+            </div>
+          </details>
 
-          <section class='section'>
-            <h2 class='section-title'>Logs</h2>
+          <details class='section settings-group'>
+            <summary>Diagnostics</summary>
+            <div class='settings-body'>
             <div class='section-grid'>
               <div class='field third'>
                 <label for='log_buffer_size_default'>Device log buffer</label>
@@ -1101,34 +1494,37 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
                 <div class='note'>How many rendered rows the browser keeps before trimming old ones.</div>
               </div>
             </div>
-          </section>
+            <div class='firmware-row' style='margin-top:14px'>
+              <a class='btn secondary' href='/logs'>Live logs</a>
+              <a class='btn secondary' href='/bms'>BMS diagnostics</a>
+              <a class='btn secondary' href='/balancer'>Balancer diagnostics</a>
+              <a class='btn secondary' href='/inverter'>Inverter diagnostics</a>
+            </div>
+            </div>
+          </details>
         </div>
         <div class='footer-actions'>
           <button class='btn' type='submit'>Save & reboot</button>
-          <button class='btn secondary' type='submit' formaction='/reboot' formmethod='post'>Reboot</button>
-          <button class='btn secondary' type='submit' formaction='/reset' formmethod='post'>Reset config</button>
         </div>
       </div>
     </form>
 
     <form method='post' action='/update' enctype='multipart/form-data' style='margin-top:16px'>
-      <div class='card'>
-        <div class='grid'>
-          <section class='section'>
-            <h2 class='section-title'>Firmware update</h2>
-            <div class='section-grid'>
-              <div class='field full'>
-                <label for='firmware_file'>Binary file</label>
-                <div class='firmware-row'>
-                  <input class='file-input' id='firmware_file' name='firmware_file' type='file' accept='.bin,application/octet-stream'>
-                  <button class='btn upload-btn' type='submit'>Upload firmware</button>
-                </div>
-                <div class='note'>Device will reboot automatically after a successful upload.</div>
+      <details class='section settings-group'>
+        <summary>Firmware update</summary>
+        <div class='settings-body'>
+          <div class='section-grid'>
+            <div class='field full'>
+              <label for='firmware_file'>Binary file</label>
+              <div class='firmware-row'>
+                <input class='file-input' id='firmware_file' name='firmware_file' type='file' accept='.bin,application/octet-stream'>
+                <button class='btn upload-btn' type='submit'>Upload firmware</button>
               </div>
+              <div class='note'>Device will reboot automatically after a successful upload.</div>
             </div>
-          </section>
+          </div>
         </div>
-      </div>
+      </details>
     </form>
   </div>
   __BUILD_BADGE__
@@ -1145,6 +1541,233 @@ extern const char SETUP_HTML[] PROGMEM = R"rawliteral(
       canToggle.addEventListener('change', updateCanPins);
       updateCanPins();
     }
+
+    const bmsModelSelect = document.getElementById('bms_model');
+    const bmsBlePicker = document.getElementById('bms-ble-picker');
+    const bmsTransportField = document.getElementById('bms-transport-field');
+    const bmsTransportSelect = document.getElementById('bms_transport');
+    const bmsWiredCommon = document.getElementById('bms-wired-common');
+    const jkWiredOptions = document.getElementById('jk-wired-options');
+    const bmsModelOptions = {
+      vision_modbus: document.getElementById('bms-vision-options'),
+      jkong: document.getElementById('bms-jkong-options'),
+      daly: document.getElementById('bms-daly-options')
+    };
+    const updateBmsModelOptions = () => {
+      Object.entries(bmsModelOptions).forEach(([model, panel]) => {
+        panel.hidden = bmsModelSelect.value !== model;
+      });
+      const vision = bmsModelSelect.value === 'vision_modbus';
+      const wired = vision || bmsTransportSelect.value === 'wired';
+      bmsTransportField.hidden = vision;
+      bmsWiredCommon.hidden = !wired;
+      document.getElementById('bms-vision-options').hidden = !vision;
+      jkWiredOptions.hidden = bmsModelSelect.value !== 'jkong' || !wired;
+      bmsBlePicker.hidden = vision || wired;
+    };
+    bmsModelSelect.addEventListener('change', updateBmsModelOptions);
+    bmsTransportSelect.addEventListener('change', updateBmsModelOptions);
+    let activeBmsModel = bmsModelSelect.value;
+    bmsModelSelect.addEventListener('change', () => {
+      if (activeBmsModel === 'vision_modbus' && bmsModelSelect.value !== 'vision_modbus') bmsTransportSelect.value = 'bluetooth';
+      if (bmsModelSelect.value === 'vision_modbus') bmsTransportSelect.value = 'wired';
+      activeBmsModel = bmsModelSelect.value;
+      updateBmsModelOptions();
+    });
+    updateBmsModelOptions();
+
+    const balancerModelSelect = document.getElementById('balancer_model');
+    const balancerDalyOptions = document.getElementById('balancer-daly-options');
+    const updateBalancerModelOptions = () => {
+      balancerDalyOptions.hidden = balancerModelSelect.value !== 'daly_ble';
+    };
+    balancerModelSelect.addEventListener('change', updateBalancerModelOptions);
+    updateBalancerModelOptions();
+
+    const inverterModelSelect = document.getElementById('inverter_model');
+    const inverterDeyeOptions = document.getElementById('inverter-deye-options');
+    const updateInverterModelOptions = () => {
+      inverterDeyeOptions.hidden = inverterModelSelect.value !== 'deye_can';
+    };
+    inverterModelSelect.addEventListener('change', updateInverterModelOptions);
+    updateInverterModelOptions();
+
+    const dalyScanButton = document.getElementById('daly-ble-scan');
+    const dalyScanStatus = document.getElementById('daly-ble-scan-status');
+    const dalyDevices = document.getElementById('daly-ble-devices');
+    const dalySelected = document.getElementById('daly-ble-selected');
+    let dalyScanPollTimer = 0;
+
+    function renderDalyDevices(data) {
+      dalySelected.textContent = data.selected || 'No device selected';
+      dalyDevices.replaceChildren();
+      if (data.running) {
+        dalyScanStatus.textContent = 'Scanning nearby BLE devices…';
+        dalyScanButton.disabled = true;
+        return;
+      }
+
+      dalyScanButton.disabled = false;
+      if (!Array.isArray(data.devices) || data.devices.length === 0) {
+        dalyScanStatus.textContent = 'Scan finished. No devices found.';
+        return;
+      }
+
+      dalyScanStatus.textContent = 'Select the DALY device from the scan results.';
+      data.devices.forEach((device) => {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--panel2)';
+
+        const details = document.createElement('div');
+        details.style.cssText = 'min-width:0;overflow-wrap:anywhere';
+        const title = document.createElement('strong');
+        title.textContent = (device.name || 'Unnamed BLE device') + (device.daly_like ? ' · DALY' : '');
+        const meta = document.createElement('div');
+        meta.className = 'note';
+        meta.textContent = (device.address || '') + ' · ' + Number(device.rssi || 0) + ' dBm';
+        details.append(title, meta);
+
+        const select = document.createElement('button');
+        select.className = 'btn secondary';
+        select.type = 'button';
+        select.textContent = device.address === data.selected ? 'Selected' : 'Select';
+        select.disabled = device.address === data.selected;
+        select.addEventListener('click', async () => {
+          select.disabled = true;
+          try {
+            const response = await fetch('/daly/select', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+              body: new URLSearchParams({address: device.address, address_type: String(device.address_type || 0)})
+            });
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || 'Could not select device');
+            dalySelected.textContent = result.selected;
+            dalyScanStatus.textContent = 'Device selection saved.';
+            renderDalyDevices({...data, selected: result.selected});
+          } catch (error) {
+            dalyScanStatus.textContent = error.message || 'Could not select device.';
+            select.disabled = false;
+          }
+        });
+
+        row.append(details, select);
+        dalyDevices.append(row);
+      });
+    }
+
+    async function pollDalyScan() {
+      try {
+        const response = await fetch('/daly/scan-status', {cache: 'no-store'});
+        const data = await response.json();
+        renderDalyDevices(data);
+        if (data.running) dalyScanPollTimer = window.setTimeout(pollDalyScan, 900);
+      } catch (error) {
+        dalyScanButton.disabled = false;
+        dalyScanStatus.textContent = 'Could not read BLE scan status.';
+      }
+    }
+
+    dalyScanButton.addEventListener('click', async () => {
+      if (dalyScanPollTimer) window.clearTimeout(dalyScanPollTimer);
+      dalyScanButton.disabled = true;
+      dalyScanStatus.textContent = 'Starting scan…';
+      dalyDevices.replaceChildren();
+      try {
+        const response = await fetch('/daly/scan', {method: 'POST'});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not start BLE scan');
+        dalyScanPollTimer = window.setTimeout(pollDalyScan, 250);
+      } catch (error) {
+        dalyScanButton.disabled = false;
+        dalyScanStatus.textContent = error.message || 'Could not start BLE scan.';
+      }
+    });
+
+    const bmsScanButton = document.getElementById('bms-ble-scan');
+    const bmsScanStatus = document.getElementById('bms-ble-scan-status');
+    const bmsDevices = document.getElementById('bms-ble-devices');
+    const bmsSelected = document.getElementById('bms-ble-selected');
+    let bmsScanPollTimer = 0;
+
+    async function pollBmsScan() {
+      try {
+        const response = await fetch('/daly/scan-status', {cache: 'no-store'});
+        const data = await response.json();
+        bmsSelected.textContent = data.bms_selected || 'No device selected';
+        bmsDevices.replaceChildren();
+        if (data.running) {
+          bmsScanStatus.textContent = 'Scanning nearby BLE devices…';
+          bmsScanButton.disabled = true;
+          bmsScanPollTimer = window.setTimeout(pollBmsScan, 900);
+          return;
+        }
+        bmsScanButton.disabled = false;
+        const typedMatches = (data.devices || []).filter((device) => bmsModelSelect.value === 'jkong' ? device.jk_like : device.daly_like);
+        const matches = typedMatches.length ? typedMatches : (data.devices || []);
+        if (!matches.length) {
+          bmsScanStatus.textContent = 'No matching BMS found. Check that it is powered and nearby.';
+          return;
+        }
+        bmsScanStatus.textContent = 'Select the BMS to monitor.';
+        matches.forEach((device) => {
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--panel2)';
+          const details = document.createElement('div');
+          details.style.cssText = 'min-width:0;overflow-wrap:anywhere';
+          const title = document.createElement('strong');
+          title.textContent = device.name || 'Unnamed BLE device';
+          const meta = document.createElement('div');
+          meta.className = 'note';
+          meta.textContent = (device.address || '') + ' · ' + Number(device.rssi || 0) + ' dBm';
+          details.append(title, meta);
+          const select = document.createElement('button');
+          select.className = 'btn secondary';
+          select.type = 'button';
+          select.textContent = device.address === data.bms_selected ? 'Selected' : 'Select';
+          select.disabled = device.address === data.bms_selected;
+          select.addEventListener('click', async () => {
+            select.disabled = true;
+            try {
+              const response = await fetch('/bms/ble/select', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+                body: new URLSearchParams({address: device.address})
+              });
+              const result = await response.json();
+              if (!response.ok) throw new Error(result.error || 'Could not select BMS');
+              bmsSelected.textContent = result.selected;
+              bmsScanStatus.textContent = 'BMS selection saved.';
+              pollBmsScan();
+            } catch (error) {
+              bmsScanStatus.textContent = error.message || 'Could not select BMS.';
+              select.disabled = false;
+            }
+          });
+          row.append(details, select);
+          bmsDevices.append(row);
+        });
+      } catch (error) {
+        bmsScanButton.disabled = false;
+        bmsScanStatus.textContent = 'Could not read BLE scan status.';
+      }
+    }
+
+    bmsScanButton.addEventListener('click', async () => {
+      if (bmsScanPollTimer) window.clearTimeout(bmsScanPollTimer);
+      bmsScanButton.disabled = true;
+      bmsScanStatus.textContent = 'Starting scan…';
+      bmsDevices.replaceChildren();
+      try {
+        const response = await fetch('/daly/scan', {method: 'POST'});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not start scan');
+        bmsScanPollTimer = window.setTimeout(pollBmsScan, 250);
+      } catch (error) {
+        bmsScanButton.disabled = false;
+        bmsScanStatus.textContent = error.message || 'Could not start scan.';
+      }
+    });
   </script>
 </body>
 </html>

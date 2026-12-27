@@ -9,6 +9,7 @@
 #include <stdarg.h>
 #include <cstring>
 #include "build_info_generated.h"
+#include "daly_ble_scan.h"
 
 #ifndef BUILD_VERSION_STRING
 #define BUILD_VERSION_STRING "unknown"
@@ -71,10 +72,24 @@ struct RuntimeConfig
   uint8_t preferredBmsId;
   uint8_t bmsIdMin;
   uint8_t bmsIdMax;
+  uint8_t jkBmsAddress;
+  char bmsTransport[12];
+  char bmsBleAddress[18];
+  uint8_t bmsBleAddressType;
+  char bmsModel[16];
 
   uint16_t logBufferSizeDefault;
   uint16_t logBufferSizeBmsCan;
   uint16_t logDomLimit;
+
+  bool enableDalyBalancerBt;
+  char balancerModel[20];
+  char dalyBleAddress[18];
+  uint8_t dalyBleAddressType;
+  char inverterModel[16];
+
+  char authPassword[65];
+  bool requireLocalPassword;
 
   char customCss[CUSTOM_CSS_MAX_LEN];
 };
@@ -116,7 +131,7 @@ struct BmsSnapshot
   uint16_t cycles = 0;
   uint16_t reservedStatus = 0;
   uint16_t cellCount = 0;
-  float cellVolts[16] = {0.0f};
+  float cellVolts[32] = {0.0f};
   float minCellV = 0.0f;
   float maxCellV = 0.0f;
   float avgCellV = 0.0f;
@@ -137,17 +152,37 @@ extern const char UI_THEME_BASE_VARS[] PROGMEM;
 extern const char UI_SHARED_CSS[] PROGMEM;
 extern const char UI_SHARED_JS[] PROGMEM;
 extern const char INDEX_HTML[] PROGMEM;
-extern const char DIAG_HTML[] PROGMEM;
+extern const char DASHBOARD_HTML[] PROGMEM;
+extern const char BALANCER_HTML[] PROGMEM;
+extern const char INVERTER_HTML[] PROGMEM;
 extern const char LOG_HTML[] PROGMEM;
 extern const char SETUP_HTML[] PROGMEM;
 
 void handleSetup();
 void handleDashboard();
+void handleBalancer();
 void handleLogs();
 String buildTopNavHtml(const char *activePage);
 String buildBadgeHtml();
 void handleFirmwareUpdate();
 void handleFirmwareUpdateUpload();
+
+uint8_t configuredBmsBleModel()
+{
+  if (strcmp(cfg.bmsTransport, "bluetooth") != 0)
+    return BMS_BLE_MODEL_NONE;
+  if (strcmp(cfg.bmsModel, "jkong") == 0)
+    return BMS_BLE_MODEL_JKONG;
+  if (strcmp(cfg.bmsModel, "daly") == 0)
+    return BMS_BLE_MODEL_DALY;
+  return BMS_BLE_MODEL_NONE;
+}
+
+void configureBleMonitors()
+{
+  configureDalyBleMonitor(cfg.enableDalyBalancerBt, cfg.dalyBleAddress, cfg.dalyBleAddressType);
+  configureBmsBleMonitor(configuredBmsBleModel(), cfg.bmsBleAddress, cfg.bmsBleAddressType);
+}
 
 struct BmsDebugState
 {
@@ -254,6 +289,8 @@ static inline float roundTo3(float value)
 
 String formatJsonFloat(float value, uint8_t decimals = 3)
 {
+  if (!isfinite(value))
+    value = 0.0f;
   char buf[20];
   snprintf(buf, sizeof(buf), "%.*f", decimals, value);
   return String(buf);
@@ -377,9 +414,21 @@ void setDefaultConfig()
   cfg.preferredBmsId = 16;
   cfg.bmsIdMin = 1;
   cfg.bmsIdMax = 16;
+  cfg.jkBmsAddress = 1;
+  copyStringField(cfg.bmsTransport, "wired");
+  cfg.bmsBleAddress[0] = '\0';
+  cfg.bmsBleAddressType = 0;
+  copyStringField(cfg.bmsModel, "vision_modbus");
   cfg.logBufferSizeDefault = LOG_BUFFER_SIZE_DEFAULT;
   cfg.logBufferSizeBmsCan = LOG_BUFFER_SIZE_BMS_CAN_DEFAULT;
   cfg.logDomLimit = 1000;
+  cfg.enableDalyBalancerBt = true;
+  copyStringField(cfg.balancerModel, "daly_ble");
+  cfg.dalyBleAddress[0] = '\0';
+  cfg.dalyBleAddressType = 0;
+  copyStringField(cfg.inverterModel, "deye_can");
+  cfg.authPassword[0] = '\0';
+  cfg.requireLocalPassword = false;
   cfg.customCss[0] = '\0';
 }
 
@@ -401,10 +450,17 @@ void sanitizeConfig()
     cfg.bmsIdMin = cfg.bmsIdMax;
     cfg.bmsIdMax = swapValue;
   }
+  if (cfg.jkBmsAddress == 0 || cfg.jkBmsAddress > 247)
+    cfg.jkBmsAddress = 1;
+  if (strcmp(cfg.bmsTransport, "wired") != 0 && strcmp(cfg.bmsTransport, "bluetooth") != 0)
+    copyStringField(cfg.bmsTransport, "wired");
   if (cfg.preferredBmsId < cfg.bmsIdMin || cfg.preferredBmsId > cfg.bmsIdMax)
   {
     cfg.preferredBmsId = cfg.bmsIdMax;
   }
+  cfg.bmsBleAddress[sizeof(cfg.bmsBleAddress) - 1] = '\0';
+  if (cfg.bmsBleAddressType > 1)
+    cfg.bmsBleAddressType = 0;
   if (cfg.logBufferSizeDefault < LOG_BUFFER_SIZE_MIN)
     cfg.logBufferSizeDefault = LOG_BUFFER_SIZE_DEFAULT;
   if (cfg.logBufferSizeDefault > LOG_BUFFER_SIZE_MAX)
@@ -417,6 +473,18 @@ void sanitizeConfig()
     cfg.logDomLimit = 1000;
   if (cfg.logDomLimit > LOG_DOM_LIMIT_MAX)
     cfg.logDomLimit = LOG_DOM_LIMIT_MAX;
+  if (cfg.dalyBleAddressType > 1)
+    cfg.dalyBleAddressType = 0;
+  if (strcmp(cfg.bmsModel, "vision_modbus") != 0 && strcmp(cfg.bmsModel, "jkong") != 0 && strcmp(cfg.bmsModel, "daly") != 0)
+    copyStringField(cfg.bmsModel, "vision_modbus");
+  if (strcmp(cfg.balancerModel, "daly_ble") != 0)
+    copyStringField(cfg.balancerModel, "daly_ble");
+  if (strcmp(cfg.inverterModel, "deye_can") != 0)
+    copyStringField(cfg.inverterModel, "deye_can");
+  cfg.dalyBleAddress[sizeof(cfg.dalyBleAddress) - 1] = '\0';
+  cfg.authPassword[sizeof(cfg.authPassword) - 1] = '\0';
+  if (cfg.authPassword[0] == '\0')
+    cfg.requireLocalPassword = false;
   cfg.customCss[CUSTOM_CSS_MAX_LEN - 1] = '\0';
 }
 
@@ -454,9 +522,23 @@ bool loadConfig()
   cfg.preferredBmsId = (uint8_t)configPrefs.getUChar("pref_bms_id", 16);
   cfg.bmsIdMin = (uint8_t)configPrefs.getUChar("bms_id_min", 1);
   cfg.bmsIdMax = (uint8_t)configPrefs.getUChar("bms_id_max", 16);
+  cfg.jkBmsAddress = (uint8_t)configPrefs.getUChar("jk_bms_addr", 1);
+  copyStringField(cfg.bmsTransport, configPrefs.getString("bms_transport", "wired"));
+  copyStringField(cfg.bmsBleAddress, configPrefs.getString("bms_ble_mac", ""));
+  cfg.bmsBleAddressType = configPrefs.getUChar("bms_ble_type", 0);
+  copyStringField(cfg.bmsModel, configPrefs.getString("bms_model", "vision_modbus"));
   cfg.logBufferSizeDefault = configPrefs.getUShort("log_buf_sz_default", configPrefs.getUShort("log_buf_sz", LOG_BUFFER_SIZE_DEFAULT));
   cfg.logBufferSizeBmsCan = configPrefs.getUShort("log_buf_sz_bms_can", LOG_BUFFER_SIZE_BMS_CAN_DEFAULT);
   cfg.logDomLimit = configPrefs.getUShort("log_dom_lim", 1000);
+  cfg.enableDalyBalancerBt = configPrefs.getBool("daly_bt_enable", true);
+  copyStringField(cfg.balancerModel, configPrefs.getString("bal_model", "daly_ble"));
+  String dalyBleAddress = configPrefs.getString("daly_ble_mac", "");
+  copyStringField(cfg.dalyBleAddress, dalyBleAddress);
+  cfg.dalyBleAddressType = configPrefs.getUChar("daly_ble_type", 0);
+  copyStringField(cfg.inverterModel, configPrefs.getString("inv_model", "deye_can"));
+  String authPassword = configPrefs.getString("auth_password", "");
+  copyStringField(cfg.authPassword, authPassword);
+  cfg.requireLocalPassword = configPrefs.getBool("auth_local", false);
   configPrefs.end();
 
   sanitizeConfig();
@@ -481,9 +563,21 @@ void saveConfig()
   configPrefs.putUChar("pref_bms_id", cfg.preferredBmsId);
   configPrefs.putUChar("bms_id_min", cfg.bmsIdMin);
   configPrefs.putUChar("bms_id_max", cfg.bmsIdMax);
+  configPrefs.putUChar("jk_bms_addr", cfg.jkBmsAddress);
+  configPrefs.putString("bms_transport", cfg.bmsTransport);
+  configPrefs.putString("bms_ble_mac", cfg.bmsBleAddress);
+  configPrefs.putUChar("bms_ble_type", cfg.bmsBleAddressType);
+  configPrefs.putString("bms_model", cfg.bmsModel);
   configPrefs.putUShort("log_buf_sz_default", cfg.logBufferSizeDefault);
   configPrefs.putUShort("log_buf_sz_bms_can", cfg.logBufferSizeBmsCan);
   configPrefs.putUShort("log_dom_lim", cfg.logDomLimit);
+  configPrefs.putBool("daly_bt_enable", cfg.enableDalyBalancerBt);
+  configPrefs.putString("bal_model", cfg.balancerModel);
+  configPrefs.putString("daly_ble_mac", cfg.dalyBleAddress);
+  configPrefs.putUChar("daly_ble_type", cfg.dalyBleAddressType);
+  configPrefs.putString("inv_model", cfg.inverterModel);
+  configPrefs.putString("auth_password", cfg.authPassword);
+  configPrefs.putBool("auth_local", cfg.requireLocalPassword);
   configPrefs.putString("custom_css", cfg.customCss);
   configPrefs.end();
   configLoaded = true;
@@ -1715,6 +1809,303 @@ bool requestBmsData(uint8_t slaveId)
   return true;
 }
 
+uint32_t configuredBmsBaudRate()
+{
+  return strcmp(cfg.bmsModel, "jkong") == 0 && strcmp(cfg.bmsTransport, "wired") == 0 ? 115200UL : 9600UL;
+}
+
+uint16_t readBmsBe16(const uint8_t *data)
+{
+  return (uint16_t)((data[0] << 8) | data[1]);
+}
+
+bool readJkModbusBlock(uint8_t slaveId, uint16_t address, uint16_t count, uint16_t *registers)
+{
+  if (count == 0 || count > 100 || registers == nullptr)
+    return false;
+  while (Serial2.available())
+    Serial2.read();
+
+  uint8_t request[8] = {slaveId, 0x03, (uint8_t)(address >> 8), (uint8_t)address, (uint8_t)(count >> 8), (uint8_t)count, 0, 0};
+  const uint16_t requestCrc = getModbusCRC(request, 6);
+  request[6] = requestCrc & 0xFF;
+  request[7] = requestCrc >> 8;
+  digitalWrite(cfg.bmsDePin, HIGH);
+  delayMicroseconds(50);
+  Serial2.write(request, sizeof(request));
+  Serial2.flush();
+  delayMicroseconds(50);
+  digitalWrite(cfg.bmsDePin, LOW);
+
+  uint8_t response[210] = {};
+  size_t received = 0;
+  size_t expected = 5 + count * 2;
+  const uint32_t started = millis();
+  while (millis() - started < 250 && received < sizeof(response))
+  {
+    if (Serial2.available())
+    {
+      response[received++] = Serial2.read();
+      if (received == 3 && response[2] != count * 2)
+      {
+        expected = 0;
+        break;
+      }
+      if (expected > 0 && received >= expected)
+        break;
+    }
+    delay(1);
+  }
+  dbg.lastPollDurationMs = millis() - started;
+  dbg.lastFrameLen = received;
+  dbg.lastResponseLen = min<uint8_t>(received, sizeof(dbg.lastResponse));
+  if (dbg.lastResponseLen)
+    memcpy(dbg.lastResponse, response, dbg.lastResponseLen);
+
+  if (received != expected || expected == 0 || response[0] != slaveId || response[1] != 0x03)
+    return false;
+  const uint16_t receivedCrc = (uint16_t)((response[received - 1] << 8) | response[received - 2]);
+  const uint16_t calculatedCrc = getModbusCRC(response, received - 2);
+  bms.crcReceived = receivedCrc;
+  bms.crcCalculated = calculatedCrc;
+  bms.rawSlaveId = response[0];
+  bms.rawFunction = response[1];
+  bms.rawByteCount = response[2];
+  if (receivedCrc != calculatedCrc)
+    return false;
+  for (uint16_t i = 0; i < count; ++i)
+    registers[i] = (uint16_t)((response[3 + i * 2] << 8) | response[4 + i * 2]);
+  return true;
+}
+
+bool requestJkongWiredBms()
+{
+  dbg.pollCount++;
+  dbg.lastPollStartMs = millis();
+  bms.lastTriedSlaveId = cfg.jkBmsAddress;
+  uint16_t cellRegisters[32] = {};
+  uint16_t telemetry[21] = {};
+  if (!readJkModbusBlock(cfg.jkBmsAddress, 0x1200, 32, cellRegisters) || !readJkModbusBlock(cfg.jkBmsAddress, 0x1290, 21, telemetry))
+  {
+    ++dbg.failCount;
+    ++bms.errorCount;
+    bms.online = false;
+    return false;
+  }
+
+  uint8_t cellCount = 0;
+  for (uint8_t i = 0; i < 32; ++i)
+  {
+    const uint16_t mv = cellRegisters[i];
+    bms.cellVolts[i] = mv >= 500 && mv <= 6000 ? roundTo3(mv / 1000.0f) : 0.0f;
+    if (bms.cellVolts[i] > 0.0f)
+      ++cellCount;
+  }
+  bms.cellCount = cellCount;
+  const uint32_t packMv = ((uint32_t)telemetry[0] << 16) | telemetry[1];
+  const uint32_t currentRaw = ((uint32_t)telemetry[4] << 16) | telemetry[5];
+  const uint16_t socPacked = telemetry[11];
+  const uint16_t sohPacked = telemetry[20];
+  bms.packV = roundTo2(packMv / 1000.0f);
+  bms.current = roundTo2((int32_t)currentRaw / 1000.0f);
+  bms.soc = (socPacked & 0xFF) <= 100 ? (socPacked & 0xFF) : (socPacked >> 8);
+  bms.soh = (sohPacked >> 8) <= 100 ? (sohPacked >> 8) : (sohPacked & 0xFF);
+  bms.tempSensorCount = 2;
+  bms.batteryTempCount = 2;
+  bms.tempSensors[0] = (int16_t)telemetry[6] / 10;
+  bms.tempSensors[1] = (int16_t)telemetry[7] / 10;
+  bms.batteryTemps[0] = bms.tempSensors[0];
+  bms.batteryTemps[1] = bms.tempSensors[1];
+  bms.minCellTemp = min(bms.tempSensors[0], bms.tempSensors[1]);
+  bms.maxCellTemp = max(bms.tempSensors[0], bms.tempSensors[1]);
+  bms.avgCellTemp = (bms.tempSensors[0] + bms.tempSensors[1]) / 2;
+  const uint32_t cycles = ((uint32_t)telemetry[16] << 16) | telemetry[17];
+  bms.cycles = min<uint32_t>(cycles, 65535);
+  bms.minCellV = 1000.0f;
+  bms.maxCellV = 0.0f;
+  float sum = 0.0f;
+  for (uint8_t i = 0; i < cellCount; ++i)
+  {
+    bms.minCellV = min(bms.minCellV, bms.cellVolts[i]);
+    bms.maxCellV = max(bms.maxCellV, bms.cellVolts[i]);
+    sum += bms.cellVolts[i];
+  }
+  if (cellCount == 0)
+    bms.minCellV = 0;
+  bms.avgCellV = cellCount ? roundTo3(sum / cellCount) : 0;
+  bms.cellDeltaV = roundTo3(bms.maxCellV - bms.minCellV);
+  bms.online = cellCount > 0;
+  bms.errorCount = bms.online ? 0 : 1;
+  bms.lastUpdateMs = millis();
+  bms.activeSlaveId = cfg.jkBmsAddress;
+  bms.rawCount = 0;
+  ++dbg.successCount;
+  dbg.lastSuccessMs = millis();
+  dbg.lastFailReason = BmsFailReason::None;
+  return bms.online;
+}
+
+bool requestDalyUartFrame(uint8_t command, uint8_t *frame)
+{
+  while (Serial2.available())
+    Serial2.read();
+  uint8_t request[13] = {0xA5, 0x80, command, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  for (uint8_t i = 0; i < 12; ++i)
+    request[12] += request[i];
+  digitalWrite(cfg.bmsDePin, HIGH);
+  delayMicroseconds(50);
+  Serial2.write(request, sizeof(request));
+  Serial2.flush();
+  delayMicroseconds(50);
+  digitalWrite(cfg.bmsDePin, LOW);
+
+  size_t received = 0;
+  const uint32_t started = millis();
+  while (millis() - started < 200 && received < 13)
+  {
+    if (Serial2.available())
+    {
+      const uint8_t value = Serial2.read();
+      if (received == 0 && value != 0xA5)
+        continue;
+      frame[received++] = value;
+    }
+    delay(1);
+  }
+  dbg.lastPollDurationMs = millis() - started;
+  dbg.lastFrameLen = received;
+  dbg.lastResponseLen = min<uint8_t>(received, sizeof(dbg.lastResponse));
+  if (dbg.lastResponseLen)
+    memcpy(dbg.lastResponse, frame, dbg.lastResponseLen);
+  if (received != 13 || frame[2] != command)
+    return false;
+  uint8_t checksum = 0;
+  for (uint8_t i = 0; i < 12; ++i)
+    checksum += frame[i];
+  return checksum == frame[12];
+}
+
+bool readDalyUartResponseFrame(uint8_t command, uint8_t *frame, uint32_t timeoutMs)
+{
+  size_t received = 0;
+  const uint32_t started = millis();
+  while (millis() - started < timeoutMs && received < 13)
+  {
+    if (Serial2.available())
+    {
+      const uint8_t value = Serial2.read();
+      if (received == 0 && value != 0xA5)
+        continue;
+      frame[received++] = value;
+    }
+    delay(1);
+  }
+  if (received != 13 || frame[2] != command)
+    return false;
+  uint8_t checksum = 0;
+  for (uint8_t i = 0; i < 12; ++i)
+    checksum += frame[i];
+  return checksum == frame[12];
+}
+
+bool requestDalyWiredBms()
+{
+  dbg.pollCount++;
+  dbg.lastPollStartMs = millis();
+  uint8_t frame[13] = {};
+  if (!requestDalyUartFrame(0x90, frame))
+  {
+    ++dbg.failCount;
+    ++bms.errorCount;
+    bms.online = false;
+    return false;
+  }
+  const float packVoltage = readBmsBe16(frame + 4) / 10.0f;
+  const float current = ((int32_t)readBmsBe16(frame + 8) - 30000) / 10.0f;
+  const uint8_t soc = (uint8_t)(readBmsBe16(frame + 10) / 10U);
+  if (!requestDalyUartFrame(0x94, frame) || frame[4] == 0 || frame[4] > 32)
+  {
+    ++dbg.failCount;
+    ++bms.errorCount;
+    bms.online = false;
+    return false;
+  }
+  const uint8_t cellCount = frame[4];
+  if (!requestDalyUartFrame(0x92, frame))
+  {
+    ++dbg.failCount;
+    ++bms.errorCount;
+    bms.online = false;
+    return false;
+  }
+  bms.tempSensors[0] = (int16_t)frame[4] - 40;
+  bms.tempSensors[1] = (int16_t)frame[6] - 40;
+  bms.tempSensorCount = 2;
+  bms.batteryTempCount = 2;
+  bms.batteryTemps[0] = bms.tempSensors[0];
+  bms.batteryTemps[1] = bms.tempSensors[1];
+
+  uint8_t frameBase = 0xFF;
+  bool receivedCells[11] = {};
+  const uint8_t neededFrames = (uint8_t)((cellCount + 2) / 3);
+  for (uint8_t i = 0; i < neededFrames; ++i)
+  {
+    const bool frameRead = i == 0 ? requestDalyUartFrame(0x95, frame) : readDalyUartResponseFrame(0x95, frame, 120);
+    if (!frameRead)
+      continue;
+    if (frameBase == 0xFF)
+      frameBase = frame[4] == 0 ? 0 : 1;
+    if (frame[4] < frameBase || frame[4] - frameBase >= 11)
+      continue;
+    const uint8_t frameIndex = frame[4] - frameBase;
+    receivedCells[frameIndex] = true;
+    for (uint8_t cell = 0; cell < 3; ++cell)
+    {
+      const uint8_t index = frameIndex * 3 + cell;
+      const uint16_t mv = readBmsBe16(frame + 5 + cell * 2);
+      if (index < cellCount && mv >= 500 && mv <= 6000)
+        bms.cellVolts[index] = roundTo3(mv / 1000.0f);
+    }
+  }
+  for (uint8_t i = 0; i < neededFrames; ++i)
+  {
+    if (!receivedCells[i])
+    {
+      ++dbg.failCount;
+      ++bms.errorCount;
+      bms.online = false;
+      return false;
+    }
+  }
+  bms.packV = roundTo2(packVoltage);
+  bms.current = roundTo2(current);
+  bms.soc = soc;
+  bms.cellCount = cellCount;
+  bms.minCellTemp = min(bms.tempSensors[0], bms.tempSensors[1]);
+  bms.maxCellTemp = max(bms.tempSensors[0], bms.tempSensors[1]);
+  bms.avgCellTemp = (bms.tempSensors[0] + bms.tempSensors[1]) / 2;
+  bms.minCellV = 1000.0f;
+  bms.maxCellV = 0.0f;
+  float sum = 0.0f;
+  for (uint8_t i = 0; i < cellCount; ++i)
+  {
+    bms.minCellV = min(bms.minCellV, bms.cellVolts[i]);
+    bms.maxCellV = max(bms.maxCellV, bms.cellVolts[i]);
+    sum += bms.cellVolts[i];
+  }
+  bms.avgCellV = roundTo3(sum / cellCount);
+  bms.cellDeltaV = roundTo3(bms.maxCellV - bms.minCellV);
+  bms.online = true;
+  bms.errorCount = 0;
+  bms.lastUpdateMs = millis();
+  bms.activeSlaveId = 1;
+  bms.rawCount = 0;
+  ++dbg.successCount;
+  dbg.lastSuccessMs = millis();
+  dbg.lastFailReason = BmsFailReason::None;
+  return true;
+}
+
 void sendCanFrame(uint32_t id, uint8_t len, uint8_t *data)
 {
   if (!cfg.enableDeyeCan)
@@ -1794,9 +2185,9 @@ void sendDeyeCanTelemetry()
 
 String buildSetupHtml()
 {
-  String html = FPSTR(SETUP_HTML);
-  html.replace("__UI_THEME_BASE_VARS__", String(FPSTR(UI_THEME_BASE_VARS)));
-  html.replace("__UI_SHARED_CSS__", String(FPSTR(UI_SHARED_CSS)));
+  String html;
+  html.reserve(30000);
+  html = FPSTR(SETUP_HTML);
   html.replace("__CUSTOM_CSS__", String(cfg.customCss));
   html.replace("__STATUS__", portalActive
                                    ? String("Access point is active on ") + AP_SSID + " (" + AP_IP.toString() + ")"
@@ -1805,7 +2196,19 @@ String buildSetupHtml()
   html.replace("__BUILD_BADGE__", buildBadgeHtml());
   html.replace("__WIFI_SSID__", htmlEscape(String(cfg.wifiSsid)));
   html.replace("__WIFI_HIDDEN_CHECKED__", cfg.wifiHidden ? "checked" : "");
+  html.replace("__AUTH_LOCAL_CHECKED__", cfg.requireLocalPassword ? "checked" : "");
+  html.replace("__AUTH_PASSWORD_STATE__", cfg.authPassword[0] ? "Configured" : "Not set; remote access is blocked");
   html.replace("__ENABLE_CAN_CHECKED__", cfg.enableDeyeCan ? "checked" : "");
+  html.replace("__ENABLE_DALY_BT_CHECKED__", cfg.enableDalyBalancerBt ? "checked" : "");
+  html.replace("__BMS_MODEL_VISION_SELECTED__", strcmp(cfg.bmsModel, "vision_modbus") == 0 ? "selected" : "");
+  html.replace("__BMS_MODEL_JKONG_SELECTED__", strcmp(cfg.bmsModel, "jkong") == 0 ? "selected" : "");
+  html.replace("__BMS_MODEL_DALY_SELECTED__", strcmp(cfg.bmsModel, "daly") == 0 ? "selected" : "");
+  html.replace("__BMS_TRANSPORT_BLUETOOTH_SELECTED__", strcmp(cfg.bmsTransport, "bluetooth") == 0 ? "selected" : "");
+  html.replace("__BMS_TRANSPORT_WIRED_SELECTED__", strcmp(cfg.bmsTransport, "wired") == 0 ? "selected" : "");
+  html.replace("__JK_BMS_ADDRESS__", String(cfg.jkBmsAddress));
+  html.replace("__BMS_BLE_SELECTED__", cfg.bmsBleAddress[0] == '\0' ? String("No device selected") : htmlEscape(String(cfg.bmsBleAddress)));
+  html.replace("__BALANCER_MODEL_DALY_SELECTED__", "selected");
+  html.replace("__INVERTER_MODEL_DEYE_SELECTED__", "selected");
   html.replace("__BMS_DE_PIN__", String(cfg.bmsDePin));
   html.replace("__BMS_RX_PIN__", String(cfg.bmsRxPin));
   html.replace("__BMS_TX_PIN__", String(cfg.bmsTxPin));
@@ -1818,20 +2221,105 @@ String buildSetupHtml()
   html.replace("__LOG_BUFFER_SIZE_BMS_CAN__", String(cfg.logBufferSizeBmsCan));
   html.replace("__LOG_BUFFER_SIZE_MAX__", String(LOG_BUFFER_SIZE_MAX));
   html.replace("__LOG_DOM_LIMIT__", String(cfg.logDomLimit));
+  html.replace("__DALY_BLE_SELECTED__", cfg.dalyBleAddress[0] == '\0' ? String("No device selected") : htmlEscape(String(cfg.dalyBleAddress)));
   html.replace("__CUSTOM_CSS_TEXT__", htmlEscape(String(cfg.customCss)));
   return html;
 }
 
+void sendHtmlWithInsertion(const String &html, const char *marker, const String &insertion)
+{
+  const int markerPosition = html.indexOf(marker);
+  if (markerPosition < 0)
+  {
+    server.send(500, "text/plain", "HTML insertion marker missing");
+    return;
+  }
+
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html", "");
+  server.sendContent(html.substring(0, markerPosition));
+  server.sendContent(insertion);
+  server.sendContent(html.substring(markerPosition + (int)strlen(marker)));
+}
+
+void updateBmsFromBleSnapshot()
+{
+  const BmsBleSnapshot snapshot = getBmsBleSnapshot();
+  if (snapshot.enabled && snapshot.cellsValid && snapshot.cellCount > 0)
+  {
+    const uint32_t ageMs = millis() - snapshot.updateMs;
+    bms.online = snapshot.connected && ageMs < 10000;
+    bms.lastUpdateMs = snapshot.updateMs;
+    bms.packV = roundTo2(snapshot.packVoltage);
+    bms.current = roundTo2(snapshot.current);
+    bms.soc = snapshot.soc;
+    bms.soh = snapshot.soh;
+    bms.cellCount = snapshot.cellCount;
+    bms.batteryTempCount = 2;
+    bms.tempSensorCount = 2;
+    bms.tempSensors[0] = snapshot.temperaturesC[0];
+    bms.tempSensors[1] = snapshot.temperaturesC[1];
+    bms.batteryTemps[0] = snapshot.temperaturesC[0];
+    bms.batteryTemps[1] = snapshot.temperaturesC[1];
+    float minCell = 1000.0f;
+    float maxCell = 0.0f;
+    float sumCell = 0.0f;
+    for (uint8_t i = 0; i < 32; ++i)
+    {
+      bms.cellVolts[i] = i < snapshot.cellCount ? roundTo3(snapshot.cellMillivolts[i] / 1000.0f) : 0.0f;
+      if (i < snapshot.cellCount && bms.cellVolts[i] > 0.0f)
+      {
+        minCell = min(minCell, bms.cellVolts[i]);
+        maxCell = max(maxCell, bms.cellVolts[i]);
+        sumCell += bms.cellVolts[i];
+      }
+    }
+    bms.minCellV = minCell == 1000.0f ? 0.0f : roundTo3(minCell);
+    bms.maxCellV = roundTo3(maxCell);
+    bms.avgCellV = maxCell > 0.0f ? roundTo3(sumCell / snapshot.cellCount) : 0.0f;
+    bms.cellDeltaV = roundTo3(maxCell - bms.minCellV);
+    bms.minCellTemp = min(snapshot.temperaturesC[0], snapshot.temperaturesC[1]);
+    bms.maxCellTemp = max(snapshot.temperaturesC[0], snapshot.temperaturesC[1]);
+    bms.avgCellTemp = (snapshot.temperaturesC[0] + snapshot.temperaturesC[1]) / 2;
+    bms.errorCount = bms.online ? 0 : 1;
+    bms.activeSlaveId = 0;
+    bms.rawCount = 0;
+  }
+  else if (snapshot.enabled && !snapshot.connected)
+  {
+    bms.online = false;
+  }
+}
+
 void handleDashboard()
+{
+  String html = FPSTR(DASHBOARD_HTML);
+  html.replace("__UI_THEME_BASE_VARS__", String(FPSTR(UI_THEME_BASE_VARS)));
+  html.replace("__UI_SHARED_CSS__", String(FPSTR(UI_SHARED_CSS)));
+  html.replace("__CUSTOM_CSS__", String(cfg.customCss));
+  const char *modelLabel = strcmp(cfg.bmsModel, "jkong") == 0 ? "JKong Bluetooth" : (strcmp(cfg.bmsModel, "daly") == 0 ? "DALY Bluetooth BMS" : "Vision V-LFP48100");
+  html.replace("__BMS_MODEL_LABEL__", modelLabel);
+  html.replace("__TOP_ACTION__", buildTopNavHtml("dashboard"));
+  html.replace("__BUILD_BADGE__", buildBadgeHtml());
+  server.send(200, "text/html", html);
+}
+
+void handleBms()
 {
   String html = FPSTR(INDEX_HTML);
   html.replace("__UI_THEME_BASE_VARS__", String(FPSTR(UI_THEME_BASE_VARS)));
   html.replace("__UI_SHARED_CSS__", String(FPSTR(UI_SHARED_CSS)));
   html.replace("__CUSTOM_CSS__", String(cfg.customCss));
+  const char *modelLabel = strcmp(cfg.bmsModel, "jkong") == 0 ? "JKong Bluetooth" : (strcmp(cfg.bmsModel, "daly") == 0 ? "DALY Bluetooth BMS" : "Vision V-LFP48100");
+  html.replace("__BMS_MODEL_LABEL__", modelLabel);
   html.replace("__UI_SHARED_JS__", String(FPSTR(UI_SHARED_JS)));
-  html.replace("__TOP_ACTION__", buildTopNavHtml("dashboard"));
+  html.replace("__TOP_ACTION__", buildTopNavHtml("bms"));
   html.replace("__BUILD_BADGE__", buildBadgeHtml());
-  server.send(200, "text/html", html);
+  String technical = "<details class='card tech'><summary>Technical diagnostics</summary>";
+  technical += String("<div class='card'><h3>BMS state and flags</h3><div>CPU temperature: ") + String(temperatureRead(), 1) + " C | Active ID: " + String(bms.activeSlaveId) + " | Last tried: " + String(bms.lastTriedSlaveId) + "</div><div>Operating: " + operatingStateText() + " | Health: " + healthText() + " | Errors: " + String(bms.errorCount) + "</div><div>Status: " + formatHex16(bms.status) + " (" + statusFlagsText() + ") | Warning: " + formatHex16(bms.warning) + " (" + warningFlagsText() + ") | Protect: " + formatHex16(bms.protect) + " (" + protectFlagsText() + ")</div><div>Cycles: " + String(bms.cycles) + " | Cells: " + String(bms.cellCount) + " | Temp sensors: " + String(bms.tempSensorCount) + " | Raw temperatures: " + formatIntArray(bms.tempSensors, bms.tempSensorCount) + "</div></div>";
+  technical += String("<div class='card'><h3>Polling and CRC</h3><div>Polls: ") + String(dbg.pollCount) + " | Success: " + String(dbg.successCount) + " | Fail: " + String(dbg.failCount) + " | Last error: " + failReasonText(dbg.lastFailReason) + "</div><div>Last poll: " + String(dbg.lastPollDurationMs) + " ms | Last frame length: " + String(dbg.lastFrameLen) + " | CRC received: " + formatHex16(bms.crcReceived) + " | calculated: " + formatHex16(bms.crcCalculated) + "</div></div>";
+  technical += buildDiagRawRegistersHtml() + buildDiagLastBmsFrameHtml() + "</details>";
+  sendHtmlWithInsertion(html, "__BMS_TECHNICAL__", technical);
 }
 
 void handleRoot()
@@ -1863,13 +2351,47 @@ void handleSave()
     return;
   }
 
+  const String newAuthPassword = server.arg("auth_password");
+  const String confirmAuthPassword = server.arg("auth_password_confirm");
+  const bool clearAuthPassword = server.hasArg("clear_auth_password");
+  const bool requireLocalPassword = !clearAuthPassword && server.hasArg("require_local_password");
+  if (!clearAuthPassword && newAuthPassword.length() > 0 && (newAuthPassword.length() < 8 || newAuthPassword.length() > 64))
+  {
+    server.send(400, "text/plain", "Password must be 8 to 64 characters.");
+    return;
+  }
+  if (!clearAuthPassword && newAuthPassword.length() > 0 && newAuthPassword != confirmAuthPassword)
+  {
+    server.send(400, "text/plain", "Password confirmation does not match.");
+    return;
+  }
+  if (requireLocalPassword && newAuthPassword.length() == 0 && cfg.authPassword[0] == '\0')
+  {
+    server.send(400, "text/plain", "Set a password before requiring it on the local network.");
+    return;
+  }
+
   copyStringField(cfg.wifiSsid, server.arg("wifi_ssid"));
   if (server.hasArg("wifi_password") && server.arg("wifi_password").length() > 0)
   {
     copyStringField(cfg.wifiPassword, server.arg("wifi_password"));
   }
   cfg.wifiHidden = server.hasArg("wifi_hidden");
+  if (clearAuthPassword)
+    cfg.authPassword[0] = '\0';
+  else if (newAuthPassword.length() > 0)
+    copyStringField(cfg.authPassword, newAuthPassword);
+  cfg.requireLocalPassword = requireLocalPassword;
   cfg.enableDeyeCan = server.hasArg("enable_deye_can");
+  cfg.enableDalyBalancerBt = server.hasArg("enable_daly_ble");
+  String bmsModel = server.arg("bms_model");
+  if (bmsModel == "jkong" || bmsModel == "daly")
+    copyStringField(cfg.bmsModel, bmsModel);
+  else
+    copyStringField(cfg.bmsModel, "vision_modbus");
+  copyStringField(cfg.bmsTransport, strcmp(cfg.bmsModel, "vision_modbus") == 0 ? "wired" : (server.arg("bms_transport") == "wired" ? "wired" : "bluetooth"));
+  copyStringField(cfg.balancerModel, "daly_ble");
+  copyStringField(cfg.inverterModel, "deye_can");
   cfg.bmsDePin = clampPinValue(server.arg("bms_de_pin").toInt());
   cfg.bmsRxPin = clampPinValue(server.arg("bms_rx_pin").toInt());
   cfg.bmsTxPin = clampPinValue(server.arg("bms_tx_pin").toInt());
@@ -1878,6 +2400,7 @@ void handleSave()
   cfg.preferredBmsId = (uint8_t)server.arg("preferred_bms_id").toInt();
   cfg.bmsIdMin = (uint8_t)server.arg("bms_id_min").toInt();
   cfg.bmsIdMax = (uint8_t)server.arg("bms_id_max").toInt();
+  cfg.jkBmsAddress = (uint8_t)server.arg("jk_bms_address").toInt();
   cfg.logBufferSizeDefault = (uint16_t)server.arg("log_buffer_size_default").toInt();
   cfg.logBufferSizeBmsCan = (uint16_t)server.arg("log_buffer_size_bms_can").toInt();
   cfg.logDomLimit = (uint16_t)server.arg("log_dom_limit").toInt();
@@ -1885,6 +2408,7 @@ void handleSave()
   sanitizeConfig();
   trimDebugLogState();
   saveConfig();
+  configureBleMonitors();
   debugPrintf("[CFG] saved ssid='%s' can=%d bms=%u range=%u..%u",
               cfg.wifiSsid,
               cfg.enableDeyeCan ? 1 : 0,
@@ -1900,6 +2424,227 @@ void handleSave()
   html += "<h1>Saved</h1><p>Settings were saved. Rebooting now...</p></body></html>";
   server.send(200, "text/html", html);
   scheduleReboot();
+}
+
+void handleDalyBleScanStart()
+{
+  if (server.method() != HTTP_POST)
+  {
+    server.send(405, "application/json", "{\"error\":\"POST only\"}");
+    return;
+  }
+
+  if (!startDalyBleScan())
+  {
+    server.send(409, "application/json", "{\"error\":\"Scan is already running or BLE is unavailable\"}");
+    return;
+  }
+
+  server.send(202, "application/json", "{\"started\":true}");
+}
+
+void handleDalyBleScanStatus()
+{
+  DynamicJsonDocument doc(3072);
+  doc["running"] = isDalyBleScanRunning();
+  doc["selected"] = cfg.dalyBleAddress;
+  doc["bms_selected"] = cfg.bmsBleAddress;
+  JsonArray devices = doc.createNestedArray("devices");
+  const uint8_t count = getDalyBleScanDeviceCount();
+  for (uint8_t i = 0; i < count; ++i)
+  {
+    DalyBleScanDevice device = {};
+    if (!getDalyBleScanDevice(i, device))
+    {
+      continue;
+    }
+    JsonObject item = devices.createNestedObject();
+    item["name"] = device.name;
+    item["address"] = device.address;
+    item["address_type"] = device.addressType;
+    item["rssi"] = device.rssi;
+    item["daly_like"] = strncmp(device.name, "DL-", 3) == 0 || strncmp(device.name, "DALY", 4) == 0;
+    item["jk_like"] = strncmp(device.name, "JK-", 3) == 0 || strncmp(device.name, "JK_", 3) == 0 || strncmp(device.name, "JK", 2) == 0;
+  }
+
+  String json;
+  json.reserve(measureJson(doc) + 1);
+  serializeJson(doc, json);
+  server.send(200, "application/json", json);
+}
+
+void handleDalyBleSelect()
+{
+  if (server.method() != HTTP_POST)
+  {
+    server.send(405, "application/json", "{\"error\":\"POST only\"}");
+    return;
+  }
+
+  String address = server.arg("address");
+  address.trim();
+  if (address.length() != 17)
+  {
+    server.send(400, "application/json", "{\"error\":\"Invalid BLE address\"}");
+    return;
+  }
+
+  bool found = false;
+  uint8_t addressType = 0;
+  const uint8_t count = getDalyBleScanDeviceCount();
+  for (uint8_t i = 0; i < count; ++i)
+  {
+    DalyBleScanDevice device = {};
+    if (getDalyBleScanDevice(i, device) && address.equalsIgnoreCase(device.address))
+    {
+      address = device.address;
+      addressType = device.addressType;
+      found = true;
+      break;
+    }
+  }
+  if (!found)
+  {
+    server.send(400, "application/json", "{\"error\":\"Scan and choose a visible device first\"}");
+    return;
+  }
+
+  copyStringField(cfg.dalyBleAddress, address);
+  cfg.dalyBleAddressType = addressType;
+  saveConfig();
+  configureBleMonitors();
+  debugPrintf("[DALY-BLE] selected device=%s", cfg.dalyBleAddress);
+
+  DynamicJsonDocument doc(256);
+  doc["selected"] = cfg.dalyBleAddress;
+  doc["enabled"] = cfg.enableDalyBalancerBt;
+  String json;
+  json.reserve(measureJson(doc) + 1);
+  serializeJson(doc, json);
+  server.send(200, "application/json", json);
+}
+
+void handleBmsBleSelect()
+{
+  if (server.method() != HTTP_POST)
+  {
+    server.send(405, "application/json", "{\"error\":\"POST only\"}");
+    return;
+  }
+
+  String address = server.arg("address");
+  address.trim();
+  if (address.length() != 17)
+  {
+    server.send(400, "application/json", "{\"error\":\"Invalid BLE address\"}");
+    return;
+  }
+  bool found = false;
+  uint8_t addressType = 0;
+  for (uint8_t i = 0; i < getDalyBleScanDeviceCount(); ++i)
+  {
+    DalyBleScanDevice device = {};
+    if (getDalyBleScanDevice(i, device) && address.equalsIgnoreCase(device.address))
+    {
+      address = device.address;
+      addressType = device.addressType;
+      found = true;
+      break;
+    }
+  }
+  if (!found)
+  {
+    server.send(400, "application/json", "{\"error\":\"Scan and choose a visible device first\"}");
+    return;
+  }
+
+  copyStringField(cfg.bmsBleAddress, address);
+  cfg.bmsBleAddressType = addressType;
+  saveConfig();
+  configureBleMonitors();
+  DynamicJsonDocument doc(256);
+  doc["selected"] = cfg.bmsBleAddress;
+  doc["model"] = cfg.bmsModel;
+  String json;
+  json.reserve(measureJson(doc) + 1);
+  serializeJson(doc, json);
+  server.send(200, "application/json", json);
+}
+
+void handleBalancer()
+{
+  String html = FPSTR(BALANCER_HTML);
+  html.replace("__UI_THEME_BASE_VARS__", String(FPSTR(UI_THEME_BASE_VARS)));
+  html.replace("__UI_SHARED_CSS__", String(FPSTR(UI_SHARED_CSS)));
+  html.replace("__UI_SHARED_JS__", String(FPSTR(UI_SHARED_JS)));
+  html.replace("__CUSTOM_CSS__", String(cfg.customCss));
+  html.replace("__TOP_ACTION__", buildTopNavHtml("balancer"));
+  html.replace("__BUILD_BADGE__", buildBadgeHtml());
+  String technical = String("<details class='card tech'><summary>Technical diagnostics</summary><div class='card'><div class='label'>DALY 0x97 response payload</div><div class='value' id='balanceRaw' style='font-family:Consolas,monospace;font-size:16px'>-</div><div class='muted' style='margin-top:8px'>Raw bytes are shown until this balancer firmware's balance-state encoding is confirmed.</div><div class='muted' id='rxDiagnostics' style='margin-top:8px;font-family:Consolas,monospace'>BLE response diagnostics: -</div><div class='muted' style='margin-top:8px'>0x97 raw age: <span id='balanceAge'>-</span></div></div></details>");
+  sendHtmlWithInsertion(html, "__BALANCER_TECHNICAL__", technical);
+}
+
+void handleInverter()
+{
+  String html = FPSTR(INVERTER_HTML);
+  html.replace("__UI_THEME_BASE_VARS__", String(FPSTR(UI_THEME_BASE_VARS)));
+  html.replace("__UI_SHARED_CSS__", String(FPSTR(UI_SHARED_CSS)));
+  html.replace("__CUSTOM_CSS__", String(cfg.customCss));
+  html.replace("__TOP_ACTION__", buildTopNavHtml("inverter"));
+  html.replace("__BUILD_BADGE__", buildBadgeHtml());
+  String technical = String("<details class='card tech'><summary>Technical diagnostics</summary>") + buildDiagCanHtml() + "</details>";
+  sendHtmlWithInsertion(html, "__INVERTER_TECHNICAL__", technical);
+}
+
+void handleDalyBleData()
+{
+  const DalyBleSnapshot snapshot = getDalyBleSnapshot();
+  DynamicJsonDocument doc(1536);
+  doc["enabled"] = snapshot.enabled;
+  doc["connected"] = snapshot.connected;
+  doc["state"] = snapshot.state;
+  doc["address"] = snapshot.address;
+  doc["cells_valid"] = snapshot.cellsValid;
+  doc["cell_count"] = snapshot.cellCount;
+  doc["last_response_command"] = snapshot.lastResponseCommand;
+  doc["cell_frame_mask"] = snapshot.cellFrameMask;
+  doc["response_count"] = snapshot.responseCount;
+  doc["cell_age_ms"] = snapshot.cellsValid ? (uint32_t)(millis() - snapshot.cellUpdateMs) : 0;
+  doc["balance_raw_valid"] = snapshot.balanceRawValid;
+  doc["balance_age_ms"] = snapshot.balanceRawValid ? (uint32_t)(millis() - snapshot.balanceUpdateMs) : 0;
+
+  JsonArray cells = doc.createNestedArray("cells_mv");
+  uint16_t minCell = 0;
+  uint16_t maxCell = 0;
+  if (snapshot.cellsValid)
+  {
+    for (uint8_t i = 0; i < snapshot.cellCount; ++i)
+    {
+      const uint16_t value = snapshot.cellMillivolts[i];
+      cells.add(value);
+      if (value > 0 && (minCell == 0 || value < minCell))
+        minCell = value;
+      if (value > maxCell)
+        maxCell = value;
+    }
+  }
+  doc["min_mv"] = minCell;
+  doc["max_mv"] = maxCell;
+  doc["delta_mv"] = maxCell >= minCell ? (uint16_t)(maxCell - minCell) : 0;
+
+  char balanceRawHex[24] = "";
+  if (snapshot.balanceRawValid)
+  {
+    snprintf(balanceRawHex, sizeof(balanceRawHex), "%02X %02X %02X %02X %02X %02X %02X %02X",
+             snapshot.balanceRaw[0], snapshot.balanceRaw[1], snapshot.balanceRaw[2], snapshot.balanceRaw[3],
+             snapshot.balanceRaw[4], snapshot.balanceRaw[5], snapshot.balanceRaw[6], snapshot.balanceRaw[7]);
+  }
+  doc["balance_raw_hex"] = balanceRawHex;
+
+  String json;
+  json.reserve(measureJson(doc) + 1);
+  serializeJson(doc, json);
+  server.send(200, "application/json", json);
 }
 
 void handleReset()
@@ -1933,7 +2678,7 @@ void handleFirmwareUpdate()
   html.reserve(768);
   html += "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
   html += "<meta http-equiv='refresh' content='4;url=/setup'>";
-  html += "<title>Firmware update</title><style>body{font-family:Arial,Helvetica,sans-serif;background:#121212;color:#f2f2f2;padding:24px;line-height:1.5}a{color:#80cbc4}</style></head><body>";
+  html += "<title>Firmware update</title><style>body{font-family:Arial,Helvetica,sans-serif;background:#121212;color:#f2f2f2;padding:24px;line-height:1.5}a{color:#557700}</style></head><body>";
   if (updateFailed)
   {
     html += "<h1>Update failed</h1><p>The firmware image was not accepted. Please try again with a valid `firmware.bin`.</p>";
@@ -1998,6 +2743,65 @@ void handleNotFound()
   server.send(404, "text/plain", "Not found");
 }
 
+bool ipInSubnet(const IPAddress &remote, const IPAddress &local, const IPAddress &mask)
+{
+  if (local == IPAddress(0, 0, 0, 0))
+    return false;
+  for (uint8_t octet = 0; octet < 4; ++octet)
+  {
+    if ((remote[octet] & mask[octet]) != (local[octet] & mask[octet]))
+      return false;
+  }
+  return true;
+}
+
+bool requestIsLocal()
+{
+  const IPAddress remote = server.client().remoteIP();
+  if (WiFi.status() == WL_CONNECTED && ipInSubnet(remote, WiFi.localIP(), WiFi.subnetMask()))
+    return true;
+  return portalActive && ipInSubnet(remote, WiFi.softAPIP(), AP_MASK);
+}
+
+bool requestIsAuthorized()
+{
+  const bool requiresPassword = !requestIsLocal() || cfg.requireLocalPassword;
+  if (!requiresPassword)
+    return true;
+  return cfg.authPassword[0] != '\0' && server.authenticate("admin", cfg.authPassword);
+}
+
+bool requireRequestAuthorization()
+{
+  if (requestIsAuthorized())
+    return true;
+  if (cfg.authPassword[0] == '\0')
+  {
+    server.send(403, "text/plain", "Remote access is disabled until an admin password is set in local Settings.");
+  }
+  else
+  {
+    server.requestAuthentication(BASIC_AUTH, "BMS");
+  }
+  return false;
+}
+
+void onAuthenticated(const char *uri, WebServer::THandlerFunction handler)
+{
+  server.on(uri, [handler]() {
+    if (requireRequestAuthorization())
+      handler();
+  });
+}
+
+void onAuthenticated(const char *uri, HTTPMethod method, WebServer::THandlerFunction handler)
+{
+  server.on(uri, method, [handler]() {
+    if (requireRequestAuthorization())
+      handler();
+  });
+}
+
 void startPortal()
 {
   if (portalActive)
@@ -2044,9 +2848,11 @@ String buildTopNavHtml(const char *activePage)
     }
   };
   addItem("Dashboard", "/", "dashboard");
+  addItem("BMS", "/bms", "bms");
+  addItem("Balancer", "/balancer", "balancer");
+  addItem("Inverter", "/inverter", "inverter");
   addItem("Settings", "/setup", "setup");
   addItem("Logs", "/logs", "logs");
-  addItem("Diagnostic", "/diag", "diag");
   addItem("JSON", "/json", "json");
   html += "</div>";
   return html;
@@ -2060,71 +2866,6 @@ String buildBadgeHtml()
   html += htmlEscape(String(BUILD_VERSION_STRING));
   html += "</div>";
   return html;
-}
-
-void handleDiag()
-{
-  uint16_t refreshSeconds = 0;
-  if (server.hasArg("upd"))
-  {
-    int requested = server.arg("upd").toInt();
-    if (requested > 0)
-      refreshSeconds = (uint16_t)requested;
-  }
-
-  String html = FPSTR(DIAG_HTML);
-  html.reserve(20000);
-  html.replace("__UI_THEME_BASE_VARS__", String(FPSTR(UI_THEME_BASE_VARS)));
-  html.replace("__UI_SHARED_CSS__", String(FPSTR(UI_SHARED_CSS)));
-  html.replace("__CUSTOM_CSS__", String(cfg.customCss));
-  html.replace("__TOP_ACTION__", buildTopNavHtml("diag"));
-  html.replace("__BUILD_BADGE__", buildBadgeHtml());
-  html.replace("__REFRESH_META__", refreshSeconds > 0 ? String("<meta http-equiv='refresh' content='") + String(refreshSeconds) + "'>" : "");
-  html.replace("__REFRESH_SECONDS__", String(refreshSeconds));
-  html.replace("__REFRESH_STATE__", refreshSeconds > 0 ? String("on (") + String(refreshSeconds) + " s)" : "off");
-  html.replace("__REFRESH_ACTION__", refreshSeconds > 0 ? "disable" : "enable");
-  html.replace("__CPU_TEMP__", String(temperatureRead(), 1) + " &deg;C");
-  html.replace("__ACTIVE_ID__", String(bms.activeSlaveId));
-  html.replace("__LAST_TRIED__", String(bms.lastTriedSlaveId));
-  html.replace("__ONLINE__", String(bms.online ? "ONLINE" : "OFFLINE"));
-  html.replace("__ERRORS__", String(bms.errorCount));
-  html.replace("__OPERATING__", operatingStateText());
-  html.replace("__HEALTH_CLASS__", healthClass());
-  html.replace("__HEALTH_TEXT__", healthText());
-  html.replace("__STATUS_HEX__", formatHex16(bms.status));
-  html.replace("__STATUS_TEXT__", statusFlagsText());
-  html.replace("__WARNING_HEX__", formatHex16(bms.warning));
-  html.replace("__WARNING_TEXT__", warningFlagsText());
-  html.replace("__PROTECT_HEX__", formatHex16(bms.protect));
-  html.replace("__PROTECT_TEXT__", protectFlagsText());
-  html.replace("__CYCLES__", String(bms.cycles));
-  html.replace("__CELL_COUNT__", String(bms.cellCount ? bms.cellCount : 15));
-  html.replace("__CRC_RX__", formatHex16(bms.crcReceived));
-  html.replace("__CRC_CALC__", formatHex16(bms.crcCalculated));
-  html.replace("__DEBUG_POLL_COUNT__", String(dbg.pollCount));
-  html.replace("__DEBUG_SUCCESS_COUNT__", String(dbg.successCount));
-  html.replace("__DEBUG_FAIL_COUNT__", String(dbg.failCount));
-  html.replace("__DEBUG_LAST_FAIL__", failReasonText(dbg.lastFailReason));
-  html.replace("__DEBUG_LAST_POLL_MS__", String(dbg.lastPollDurationMs));
-  html.replace("__DEBUG_LAST_FRAME_LEN__", String(dbg.lastFrameLen));
-  html.replace("__DEBUG_TEMP_SENSORS__", formatIntArray(bms.tempSensors, bms.tempSensorCount));
-  html.replace("__DEBUG_TEMP_SENSOR_COUNT__", String(bms.tempSensorCount));
-  html.replace("__LOG_DOM_LIMIT__", String(cfg.logDomLimit));
-
-  const char *marker = "__DIAG_BLOCKS__";
-  int markerPos = html.indexOf(marker);
-  if (markerPos < 0)
-  {
-    server.send(500, "text/plain", "Diagnostics template error");
-    return;
-  }
-
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.send(200, "text/html", "");
-  server.sendContent(html.substring(0, markerPos));
-  server.sendContent(buildDiagRawRegistersHtml());
-  server.sendContent(buildDiagCanHtml());
-  server.sendContent(html.substring(markerPos + (int)strlen(marker)));
 }
 
 void handleLogs()
@@ -2237,6 +2978,38 @@ void maintainLogStreamClients()
   }
 }
 
+const char *safeBalancerState(const char *state)
+{
+  static const char *const validStates[] = {"disabled", "select a device", "scanning", "connecting", "connected", "connect failed", "GATT unsupported", "notify failed", "write failed"};
+  for (const char *valid : validStates)
+  {
+    if (state != nullptr && strncmp(state, valid, 24) == 0)
+      return valid;
+  }
+  return "unknown";
+}
+
+bool isValidBleAddress(const char *address)
+{
+  if (address == nullptr || strlen(address) != 17)
+    return false;
+  for (uint8_t i = 0; i < 17; ++i)
+  {
+    if (i % 3 == 2)
+    {
+      if (address[i] != ':')
+        return false;
+    }
+    else
+    {
+      const char ch = address[i];
+      if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')))
+        return false;
+    }
+  }
+  return true;
+}
+
 void fillTelemetryJson(JsonObject root)
 {
   JsonObject system = root.createNestedObject("system");
@@ -2337,7 +3110,7 @@ void fillTelemetryJson(JsonObject root)
   cells["max_v"] = serialized(formatJsonFloat(bms.maxCellV));
   cells["delta_v"] = serialized(formatJsonFloat(bms.cellDeltaV));
   JsonArray cellVoltages = cells.createNestedArray("voltages_v");
-  for (int i = 0; i < 16; i++)
+  for (int i = 0; i < 32; i++)
   {
     cellVoltages.add(serialized(formatJsonFloat(bms.cellVolts[i])));
   }
@@ -2352,6 +3125,58 @@ void fillTelemetryJson(JsonObject root)
   build["version"] = BUILD_VERSION_STRING;
   build["source"] = BUILD_VERSION_SOURCE;
   build["stamp"] = BUILD_VERSION_STAMP;
+
+  // Keep the original top-level fields for existing clients, and expose the
+  // same telemetry under explicit device sections for newer integrations.
+  JsonObject bmsSection = root.createNestedObject("bms");
+  bmsSection["model"] = cfg.bmsModel;
+  bmsSection["transport"] = cfg.bmsTransport;
+  bmsSection["online"] = bms.online;
+  bmsSection["connected"] = bms.online;
+  bmsSection["last_update_ms"] = bms.lastUpdateMs;
+  bmsSection["status"] = root["status"];
+  bmsSection["pack"] = root["pack"];
+  bmsSection["temperatures"] = root["temperatures"];
+  bmsSection["limits"] = root["limits"];
+  bmsSection["cells"] = root["cells"];
+  bmsSection["diagnostics"] = root["diagnostics"];
+
+  const DalyBleSnapshot bal = getDalyBleSnapshot();
+  JsonObject balancer = root.createNestedObject("balancer");
+  balancer["model"] = cfg.balancerModel;
+  balancer["enabled"] = bal.enabled;
+  balancer["connected"] = bal.connected;
+  balancer["state"] = safeBalancerState(bal.state);
+  // The BLE task's snapshot text may be transient while the device is
+  // disconnected. Only publish the validated configured address here.
+  balancer["address"] = isValidBleAddress(cfg.dalyBleAddress) ? cfg.dalyBleAddress : "";
+  balancer["cells_valid"] = bal.cellsValid;
+  balancer["cell_count"] = bal.cellCount;
+  balancer["cell_age_ms"] = bal.cellsValid ? (uint32_t)(millis() - bal.cellUpdateMs) : 0;
+  JsonArray balVoltages = balancer.createNestedArray("voltages_v");
+  uint16_t balMin = 0, balMax = 0;
+  if (bal.cellsValid)
+  {
+    for (uint8_t i = 0; i < bal.cellCount; ++i)
+    {
+      const uint16_t mv = bal.cellMillivolts[i];
+      balVoltages.add(mv / 1000.0f);
+      if (mv > 0 && (balMin == 0 || mv < balMin)) balMin = mv;
+      if (mv > balMax) balMax = mv;
+    }
+  }
+  balancer["min_v"] = balMin / 1000.0f;
+  balancer["max_v"] = balMax / 1000.0f;
+  balancer["delta_v"] = balMax >= balMin ? (balMax - balMin) / 1000.0f : 0.0f;
+  balancer["last_response_command"] = bal.lastResponseCommand;
+  balancer["cell_frame_mask"] = bal.cellFrameMask;
+  balancer["response_count"] = bal.responseCount;
+  balancer["balance_raw_valid"] = bal.balanceRawValid;
+  balancer["balance_age_ms"] = bal.balanceRawValid ? (uint32_t)(millis() - bal.balanceUpdateMs) : 0;
+  char balRaw[24] = "";
+  if (bal.balanceRawValid)
+    snprintf(balRaw, sizeof(balRaw), "%02X %02X %02X %02X %02X %02X %02X %02X", bal.balanceRaw[0], bal.balanceRaw[1], bal.balanceRaw[2], bal.balanceRaw[3], bal.balanceRaw[4], bal.balanceRaw[5], bal.balanceRaw[6], bal.balanceRaw[7]);
+  balancer["balance_raw_hex"] = balRaw;
 }
 
 void handleJson()
@@ -2360,9 +3185,72 @@ void handleJson()
   JsonObject root = doc.to<JsonObject>();
   fillTelemetryJson(root);
 
+  if (doc.overflowed())
+  {
+    server.send(500, "application/json", "{\"error\":\"JSON document capacity exceeded\"}");
+    return;
+  }
+
   String json;
   json.reserve(measureJson(doc) + 1);
   serializeJson(doc, json);
+  server.send(200, "application/json", json);
+}
+
+void handleJsonPath()
+{
+  DynamicJsonDocument doc(JSON_DOC_CAPACITY);
+  JsonObject root = doc.to<JsonObject>();
+  fillTelemetryJson(root);
+
+  if (doc.overflowed())
+  {
+    server.send(500, "application/json", "{\"error\":\"JSON document capacity exceeded\"}");
+    return;
+  }
+
+  String path = server.uri();
+  path.remove(0, 6); // /json/
+  JsonVariantConst value = doc.as<JsonVariantConst>();
+  while (path.length() > 0)
+  {
+    const int slash = path.indexOf('/');
+    String part = slash < 0 ? path : path.substring(0, slash);
+    if (part.length() == 0)
+    {
+      server.send(400, "application/json", "{\"error\":\"Empty path segment\"}");
+      return;
+    }
+    if (value.is<JsonArrayConst>())
+    {
+      char *end = nullptr;
+      const unsigned long index = strtoul(part.c_str(), &end, 10);
+      if (!end || *end != '\0' || end == part.c_str())
+      {
+        server.send(400, "application/json", "{\"error\":\"Array path segment must be an index\"}");
+        return;
+      }
+      value = value[index];
+    }
+    else if (value.is<JsonObjectConst>())
+      value = value[part.c_str()];
+    else
+    {
+      server.send(404, "application/json", "{\"error\":\"Path not found\"}");
+      return;
+    }
+    if (value.isNull())
+    {
+      server.send(404, "application/json", "{\"error\":\"Path not found\"}");
+      return;
+    }
+    if (slash < 0) break;
+    path = path.substring(slash + 1);
+  }
+
+  String json;
+  json.reserve(measureJson(value) + 1);
+  serializeJson(value, json);
   server.send(200, "application/json", json);
 }
 
@@ -2384,7 +3272,9 @@ void setup()
               cfg.canTxPin);
   debugPrintf("[BOOT] starting");
   debugPrintf("[BOOT] BMS RX=%u TX=%u DE=%u CAN RX=%u TX=%u", cfg.bmsRxPin, cfg.bmsTxPin, cfg.bmsDePin, cfg.canRxPin, cfg.canTxPin);
-  Serial2.begin(9600, SERIAL_8N1, cfg.bmsRxPin, cfg.bmsTxPin);
+  Serial2.begin(configuredBmsBaudRate(), SERIAL_8N1, cfg.bmsRxPin, cfg.bmsTxPin);
+  initDalyBleScan();
+  configureBleMonitors();
   pinMode(cfg.bmsDePin, OUTPUT);
   digitalWrite(cfg.bmsDePin, LOW);
 
@@ -2442,18 +3332,44 @@ void setup()
     startPortal();
   }
 
-  server.on("/", handleRoot);
-  server.on("/setup", handleSetup);
-  server.on("/save", HTTP_POST, handleSave);
-  server.on("/reboot", HTTP_POST, handleReboot);
-  server.on("/reset", HTTP_POST, handleReset);
-  server.on("/update", HTTP_POST, handleFirmwareUpdate, handleFirmwareUpdateUpload);
-  server.on("/diag", handleDiag);
-  server.on("/logs", handleLogs);
-  server.on("/log", handleLog);
-  server.on("/log-stream", handleLogStream);
-  server.on("/json", handleJson);
-  server.onNotFound(handleNotFound);
+  onAuthenticated("/", handleRoot);
+  onAuthenticated("/bms", handleBms);
+  onAuthenticated("/setup", handleSetup);
+  onAuthenticated("/save", HTTP_POST, handleSave);
+  onAuthenticated("/daly/scan", HTTP_POST, handleDalyBleScanStart);
+  onAuthenticated("/daly/scan-status", handleDalyBleScanStatus);
+  onAuthenticated("/daly/select", HTTP_POST, handleDalyBleSelect);
+  onAuthenticated("/bms/ble/select", HTTP_POST, handleBmsBleSelect);
+  onAuthenticated("/daly/data", handleDalyBleData);
+  onAuthenticated("/balancer", handleBalancer);
+  onAuthenticated("/inverter", handleInverter);
+  onAuthenticated("/reboot", HTTP_POST, handleReboot);
+  onAuthenticated("/reset", HTTP_POST, handleReset);
+  server.on("/update", HTTP_POST,
+            []() {
+              if (requireRequestAuthorization())
+                handleFirmwareUpdate();
+            },
+            []() {
+              const HTTPUpload &upload = server.upload();
+              if (requestIsAuthorized())
+                handleFirmwareUpdateUpload();
+              else if (upload.status == UPLOAD_FILE_START)
+                Update.abort();
+            });
+  onAuthenticated("/logs", handleLogs);
+  onAuthenticated("/log", handleLog);
+  onAuthenticated("/log-stream", handleLogStream);
+  onAuthenticated("/json", handleJson);
+  server.onNotFound([]() {
+    if (requireRequestAuthorization())
+    {
+      if (server.uri().startsWith("/json/"))
+        handleJsonPath();
+      else
+        handleNotFound();
+    }
+  });
   server.begin();
   debugPrintf("[HTTP] server started");
 }
@@ -2479,16 +3395,30 @@ void loop()
     stopPortal();
   }
 
+  if (strcmp(cfg.bmsModel, "vision_modbus") != 0 && strcmp(cfg.bmsTransport, "bluetooth") == 0)
+    updateBmsFromBleSnapshot();
+
   if (millis() - lastPoll >= 3000)
   {
-    bool ok = requestBmsData(bms.online ? bms.activeSlaveId : scanId);
-    if (!ok && !bms.online)
+    if (strcmp(cfg.bmsModel, "vision_modbus") == 0)
     {
-      scanId++;
-      if (scanId > cfg.bmsIdMax)
+      bool ok = requestBmsData(bms.online ? bms.activeSlaveId : scanId);
+      if (!ok && !bms.online)
       {
-        scanId = cfg.bmsIdMin;
+        scanId++;
+        if (scanId > cfg.bmsIdMax)
+        {
+          scanId = cfg.bmsIdMin;
+        }
       }
+    }
+    else if (strcmp(cfg.bmsTransport, "wired") == 0 && strcmp(cfg.bmsModel, "jkong") == 0)
+    {
+      requestJkongWiredBms();
+    }
+    else if (strcmp(cfg.bmsTransport, "wired") == 0 && strcmp(cfg.bmsModel, "daly") == 0)
+    {
+      requestDalyWiredBms();
     }
     lastPoll = millis();
   }

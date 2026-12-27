@@ -1,0 +1,821 @@
+#include "daly_ble_scan.h"
+
+#include <NimBLEDevice.h>
+#include <cstring>
+
+namespace
+{
+constexpr uint8_t DALY_BLE_SCAN_DEVICE_CAPACITY = 16;
+constexpr uint32_t DALY_BLE_SCAN_DURATION_SECONDS = 6;
+constexpr uint8_t DALY_CELL_COUNT = 15;
+constexpr uint8_t DALY_CELL_FRAME_COUNT = 5;
+
+struct ScanState
+{
+  bool initialized = false;
+  bool running = false;
+  uint8_t count = 0;
+  DalyBleScanDevice devices[DALY_BLE_SCAN_DEVICE_CAPACITY] = {};
+};
+
+struct MonitorControl
+{
+  bool enabled = true;
+  char address[18] = "";
+  uint8_t addressType = 0;
+};
+
+struct BmsMonitorControl
+{
+  uint8_t model = BMS_BLE_MODEL_NONE;
+  char address[18] = "";
+  uint8_t addressType = 0;
+};
+
+ScanState scanState;
+MonitorControl monitorControl;
+DalyBleSnapshot monitorSnapshot = {};
+BmsMonitorControl bmsMonitorControl;
+BmsBleSnapshot bmsBleSnapshot = {};
+portMUX_TYPE scanStateMux = portMUX_INITIALIZER_UNLOCKED;
+portMUX_TYPE monitorMux = portMUX_INITIALIZER_UNLOCKED;
+portMUX_TYPE bmsBleMux = portMUX_INITIALIZER_UNLOCKED;
+NimBLEScan *scanner = nullptr;
+
+uint8_t notifyFrame[13] = {};
+uint8_t notifyFrameLength = 0;
+uint8_t receivedCellFrames = 0;
+uint8_t bmsNotifyFrame[13] = {};
+uint8_t bmsNotifyFrameLength = 0;
+uint16_t bmsReceivedCellFrames = 0;
+int8_t bmsCellFrameBase = -1;
+uint8_t jkFrame[300] = {};
+uint16_t jkFrameLength = 0;
+uint8_t jkHeaderMatch = 0;
+volatile uint8_t activeBmsBleModel = BMS_BLE_MODEL_NONE;
+
+void copyString(char *destination, size_t capacity, const char *source)
+{
+  if (capacity == 0)
+  {
+    return;
+  }
+  snprintf(destination, capacity, "%s", source ? source : "");
+}
+
+bool validDalyFrame(const uint8_t *frame)
+{
+  if (frame[0] != 0xA5)
+  {
+    return false;
+  }
+  uint8_t checksum = 0;
+  for (uint8_t i = 0; i < 12; ++i)
+  {
+    checksum += frame[i];
+  }
+  return checksum == frame[12];
+}
+
+void processDalyFrame(const uint8_t *frame)
+{
+  if (!validDalyFrame(frame))
+  {
+    return;
+  }
+
+  const uint8_t command = frame[2];
+  ++monitorSnapshot.responseCount;
+  monitorSnapshot.lastResponseCommand = command;
+  if (command == 0x95)
+  {
+    // This balancer numbers 0x95 cell frames from 1, unlike the common
+    // zero-based DALY BMS format. Convert to a zero-based local index.
+    const uint8_t responseFrameNumber = frame[4];
+    if (responseFrameNumber == 0 || responseFrameNumber > DALY_CELL_FRAME_COUNT)
+    {
+      return;
+    }
+    const uint8_t frameIndex = responseFrameNumber - 1;
+
+    monitorSnapshot.cellFrameMask |= (uint8_t)(1U << frameIndex);
+
+    for (uint8_t offset = 0; offset < 3; ++offset)
+    {
+      const uint8_t cellIndex = (uint8_t)(frameIndex * 3 + offset);
+      if (cellIndex >= DALY_CELL_COUNT)
+      {
+        break;
+      }
+      const uint8_t dataIndex = (uint8_t)(5 + offset * 2);
+      const uint16_t millivolts = (uint16_t)((frame[dataIndex] << 8) | frame[dataIndex + 1]);
+      if (millivolts >= 500 && millivolts <= 6000)
+      {
+        monitorSnapshot.cellMillivolts[cellIndex] = millivolts;
+      }
+    }
+
+    receivedCellFrames |= (uint8_t)(1U << frameIndex);
+    if (receivedCellFrames == (uint8_t)((1U << DALY_CELL_FRAME_COUNT) - 1U))
+    {
+      monitorSnapshot.cellCount = DALY_CELL_COUNT;
+      monitorSnapshot.cellsValid = true;
+      monitorSnapshot.cellUpdateMs = millis();
+      receivedCellFrames = 0;
+    }
+  }
+  else if (command == 0x97)
+  {
+    memcpy(monitorSnapshot.balanceRaw, frame + 4, sizeof(monitorSnapshot.balanceRaw));
+    monitorSnapshot.balanceRawValid = true;
+    monitorSnapshot.balanceUpdateMs = millis();
+  }
+}
+
+void notifyCallback(NimBLERemoteCharacteristic *, uint8_t *data, size_t length, bool)
+{
+  portENTER_CRITICAL(&monitorMux);
+  for (size_t i = 0; i < length; ++i)
+  {
+    const uint8_t value = data[i];
+    if (notifyFrameLength == 0 && value != 0xA5)
+    {
+      continue;
+    }
+    notifyFrame[notifyFrameLength++] = value;
+    if (notifyFrameLength == sizeof(notifyFrame))
+    {
+      processDalyFrame(notifyFrame);
+      notifyFrameLength = 0;
+    }
+  }
+  portEXIT_CRITICAL(&monitorMux);
+}
+
+uint16_t readBe16(const uint8_t *data)
+{
+  return (uint16_t)((data[0] << 8) | data[1]);
+}
+
+uint16_t readLe16(const uint8_t *data)
+{
+  return (uint16_t)(data[0] | (data[1] << 8));
+}
+
+uint32_t readLe32(const uint8_t *data)
+{
+  return (uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
+void processBmsDalyFrame(const uint8_t *frame)
+{
+  if (!validDalyFrame(frame))
+    return;
+
+  const uint8_t command = frame[2];
+  ++bmsBleSnapshot.responseCount;
+  if (command == 0x90)
+  {
+    bmsBleSnapshot.packVoltage = readBe16(frame + 4) / 10.0f;
+    bmsBleSnapshot.current = ((int32_t)readBe16(frame + 8) - 30000) / 10.0f;
+    bmsBleSnapshot.soc = (uint8_t)(readBe16(frame + 10) / 10U);
+  }
+  else if (command == 0x92)
+  {
+    bmsBleSnapshot.temperaturesC[0] = (int16_t)frame[4] - 40;
+    bmsBleSnapshot.temperaturesC[1] = (int16_t)frame[6] - 40;
+  }
+  else if (command == 0x94)
+  {
+    if (frame[4] > 0 && frame[4] <= 32)
+      bmsBleSnapshot.cellCount = frame[4];
+  }
+  else if (command == 0x95)
+  {
+    const uint8_t frameNumber = frame[4];
+    if (frameNumber > 11)
+      return;
+    if (bmsCellFrameBase < 0)
+      bmsCellFrameBase = frameNumber == 0 ? 0 : 1;
+    if (frameNumber < bmsCellFrameBase)
+      return;
+    const uint8_t frameIndex = frameNumber - bmsCellFrameBase;
+    for (uint8_t i = 0; i < 3; ++i)
+    {
+      const uint8_t cellIndex = (uint8_t)(frameIndex * 3 + i);
+      const uint16_t mv = readBe16(frame + 5 + i * 2);
+      if (cellIndex < 32 && mv >= 500 && mv <= 6000)
+        bmsBleSnapshot.cellMillivolts[cellIndex] = mv;
+    }
+    bmsReceivedCellFrames |= (uint16_t)(1U << frameIndex);
+    const uint8_t neededFrames = (uint8_t)((bmsBleSnapshot.cellCount + 2) / 3);
+    if (neededFrames > 0 && neededFrames <= 11 && (bmsReceivedCellFrames & (uint16_t)((1U << neededFrames) - 1U)) == (uint16_t)((1U << neededFrames) - 1U))
+    {
+      bmsBleSnapshot.cellsValid = true;
+      bmsBleSnapshot.updateMs = millis();
+      bmsReceivedCellFrames = 0;
+    }
+  }
+}
+
+void processJkFrame(const uint8_t *frame)
+{
+  if (frame[0] != 0x55 || frame[1] != 0xAA || frame[2] != 0xEB || frame[3] != 0x90 || frame[4] != 0x02)
+    return;
+  uint8_t checksum = 0;
+  for (uint16_t i = 0; i < 299; ++i)
+    checksum += frame[i];
+  if (checksum != frame[299])
+    return;
+
+  uint8_t cellCount = 0;
+  for (uint8_t i = 0; i < 32; ++i)
+  {
+    const uint16_t mv = readLe16(frame + 6 + i * 2);
+    if (mv >= 500 && mv <= 6000)
+    {
+      bmsBleSnapshot.cellMillivolts[i] = mv;
+      ++cellCount;
+    }
+    else
+    {
+      bmsBleSnapshot.cellMillivolts[i] = 0;
+    }
+  }
+  bmsBleSnapshot.cellCount = cellCount;
+  bmsBleSnapshot.packVoltage = readLe32(frame + 150) / 1000.0f;
+  bmsBleSnapshot.current = (int32_t)readLe32(frame + 158) / 1000.0f;
+  bmsBleSnapshot.temperaturesC[0] = (int16_t)readLe16(frame + 162) / 10;
+  bmsBleSnapshot.temperaturesC[1] = (int16_t)readLe16(frame + 164) / 10;
+  bmsBleSnapshot.soc = frame[173];
+  bmsBleSnapshot.soh = frame[190];
+  bmsBleSnapshot.updateMs = millis();
+  bmsBleSnapshot.cellsValid = cellCount > 0;
+  ++bmsBleSnapshot.responseCount;
+}
+
+void processJkNotification(const uint8_t *data, size_t length)
+{
+  static const uint8_t header[4] = {0x55, 0xAA, 0xEB, 0x90};
+  for (size_t i = 0; i < length; ++i)
+  {
+    const uint8_t value = data[i];
+    if (jkFrameLength == 0)
+    {
+      if (value == header[jkHeaderMatch])
+      {
+        jkFrame[jkHeaderMatch++] = value;
+        if (jkHeaderMatch == sizeof(header))
+        {
+          jkFrameLength = sizeof(header);
+          jkHeaderMatch = 0;
+        }
+      }
+      else
+      {
+        jkHeaderMatch = value == header[0] ? 1 : 0;
+        if (jkHeaderMatch)
+          jkFrame[0] = value;
+      }
+      continue;
+    }
+
+    jkFrame[jkFrameLength++] = value;
+    if (jkFrameLength == sizeof(jkFrame))
+    {
+      processJkFrame(jkFrame);
+      jkFrameLength = 0;
+      jkHeaderMatch = 0;
+    }
+  }
+}
+
+void bmsNotifyCallback(NimBLERemoteCharacteristic *, uint8_t *data, size_t length, bool)
+{
+  portENTER_CRITICAL(&bmsBleMux);
+  if (activeBmsBleModel == BMS_BLE_MODEL_JKONG)
+  {
+    processJkNotification(data, length);
+  }
+  else if (activeBmsBleModel == BMS_BLE_MODEL_DALY)
+  {
+    for (size_t i = 0; i < length; ++i)
+    {
+      const uint8_t value = data[i];
+      if (bmsNotifyFrameLength == 0 && value != 0xA5)
+        continue;
+      bmsNotifyFrame[bmsNotifyFrameLength++] = value;
+      if (bmsNotifyFrameLength == sizeof(bmsNotifyFrame))
+      {
+        processBmsDalyFrame(bmsNotifyFrame);
+        bmsNotifyFrameLength = 0;
+      }
+    }
+  }
+  portEXIT_CRITICAL(&bmsBleMux);
+}
+
+void scanTask(void *)
+{
+  // Let both BLE monitor tasks release their connections before discovery starts.
+  vTaskDelay(pdMS_TO_TICKS(300));
+  NimBLEScanResults results = scanner->start(DALY_BLE_SCAN_DURATION_SECONDS, false);
+  DalyBleScanDevice found[DALY_BLE_SCAN_DEVICE_CAPACITY] = {};
+  uint8_t foundCount = 0;
+
+  const int resultCount = results.getCount();
+  for (int i = 0; i < resultCount && foundCount < DALY_BLE_SCAN_DEVICE_CAPACITY; ++i)
+  {
+    NimBLEAdvertisedDevice advertised = results.getDevice((uint32_t)i);
+
+    DalyBleScanDevice &device = found[foundCount++];
+    const std::string address = advertised.getAddress().toString();
+    copyString(device.address, sizeof(device.address), address.c_str());
+    device.addressType = advertised.getAddressType();
+    device.rssi = (int8_t)advertised.getRSSI();
+
+    if (advertised.haveName())
+    {
+      const std::string name = advertised.getName();
+      copyString(device.name, sizeof(device.name), name.c_str());
+    }
+    else
+    {
+      copyString(device.name, sizeof(device.name), "Unnamed BLE device");
+    }
+  }
+
+  scanner->clearResults();
+  portENTER_CRITICAL(&scanStateMux);
+  scanState.count = foundCount;
+  memcpy(scanState.devices, found, sizeof(found));
+  scanState.running = false;
+  portEXIT_CRITICAL(&scanStateMux);
+
+  vTaskDelete(nullptr);
+}
+
+MonitorControl getMonitorControl()
+{
+  MonitorControl control = {};
+  portENTER_CRITICAL(&monitorMux);
+  control = monitorControl;
+  portEXIT_CRITICAL(&monitorMux);
+  return control;
+}
+
+void setMonitorState(const char *state, bool connected)
+{
+  portENTER_CRITICAL(&monitorMux);
+  copyString(monitorSnapshot.state, sizeof(monitorSnapshot.state), state);
+  monitorSnapshot.connected = connected;
+  portEXIT_CRITICAL(&monitorMux);
+}
+
+bool requestDalyCommand(NimBLERemoteCharacteristic *writer, uint8_t command)
+{
+  // Daly UART frames use 0x40 as the host address in requests. Replies use
+  // 0x01; 0x80 here prevents the balancer from recognizing the command.
+  uint8_t request[13] = {0xA5, 0x40, command, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  for (uint8_t i = 0; i < 12; ++i)
+  {
+    request[12] += request[i];
+  }
+  return writer->writeValue(request, sizeof(request), false);
+}
+
+BmsMonitorControl getBmsMonitorControl()
+{
+  BmsMonitorControl control = {};
+  portENTER_CRITICAL(&bmsBleMux);
+  control = bmsMonitorControl;
+  portEXIT_CRITICAL(&bmsBleMux);
+  return control;
+}
+
+bool requestJkCommand(NimBLERemoteCharacteristic *writer, uint8_t command)
+{
+  static uint8_t counter = 0;
+  uint8_t request[20] = {0xAA, 0x55, 0x90, 0xEB, command, 0};
+  request[16] = counter++;
+  for (uint8_t i = 0; i < 19; ++i)
+    request[19] += request[i];
+  return writer->writeValue(request, sizeof(request), false);
+}
+
+void bmsMonitorTask(void *)
+{
+  NimBLEClient *client = nullptr;
+  NimBLERemoteCharacteristic *notifyCharacteristic = nullptr;
+  NimBLERemoteCharacteristic *writeCharacteristic = nullptr;
+  char connectedAddress[18] = "";
+  uint8_t connectedAddressType = 0;
+  uint8_t connectedModel = BMS_BLE_MODEL_NONE;
+  uint32_t lastDalyRequestMs = 0;
+
+  while (true)
+  {
+    const BmsMonitorControl control = getBmsMonitorControl();
+    const bool enabled = control.model != BMS_BLE_MODEL_NONE && control.address[0] != '\0';
+    const bool scanning = isDalyBleScanRunning();
+    const bool changed = control.model != connectedModel || strcmp(control.address, connectedAddress) != 0 || control.addressType != connectedAddressType;
+
+    if (!enabled || scanning || changed || (client && !client->isConnected()))
+    {
+      if (client)
+      {
+        if (client->isConnected())
+          client->disconnect();
+        NimBLEDevice::deleteClient(client);
+        client = nullptr;
+        notifyCharacteristic = nullptr;
+        writeCharacteristic = nullptr;
+      }
+      connectedAddress[0] = '\0';
+      connectedModel = BMS_BLE_MODEL_NONE;
+      activeBmsBleModel = BMS_BLE_MODEL_NONE;
+
+      portENTER_CRITICAL(&bmsBleMux);
+      bmsNotifyFrameLength = 0;
+      bmsReceivedCellFrames = 0;
+      bmsCellFrameBase = -1;
+      jkFrameLength = 0;
+      jkHeaderMatch = 0;
+      bmsBleSnapshot.connected = false;
+      bmsBleSnapshot.enabled = control.model != BMS_BLE_MODEL_NONE;
+      if (!enabled)
+      {
+        copyString(bmsBleSnapshot.state, sizeof(bmsBleSnapshot.state), control.model == BMS_BLE_MODEL_NONE ? "disabled" : "select a device");
+        bmsBleSnapshot.cellsValid = false;
+        bmsBleSnapshot.cellCount = 0;
+        bmsBleSnapshot.responseCount = 0;
+        memset(bmsBleSnapshot.cellMillivolts, 0, sizeof(bmsBleSnapshot.cellMillivolts));
+      }
+      else
+      {
+        copyString(bmsBleSnapshot.state, sizeof(bmsBleSnapshot.state), scanning ? "scanning" : "connecting");
+      }
+      portEXIT_CRITICAL(&bmsBleMux);
+
+      if (!enabled || scanning)
+      {
+        vTaskDelay(pdMS_TO_TICKS(200));
+        continue;
+      }
+
+      NimBLEAddress address(std::string(control.address), control.addressType);
+      client = NimBLEDevice::createClient(address);
+      if (!client || !client->connect(address))
+      {
+        if (client)
+        {
+          NimBLEDevice::deleteClient(client);
+          client = nullptr;
+        }
+        portENTER_CRITICAL(&bmsBleMux);
+        copyString(bmsBleSnapshot.state, sizeof(bmsBleSnapshot.state), "connect failed");
+        portEXIT_CRITICAL(&bmsBleMux);
+        vTaskDelay(pdMS_TO_TICKS(2500));
+        continue;
+      }
+
+      NimBLERemoteService *service = client->getService(NimBLEUUID((uint16_t)(control.model == BMS_BLE_MODEL_JKONG ? 0xFFE0 : 0xFFF0)));
+      if (service)
+      {
+        if (control.model == BMS_BLE_MODEL_JKONG)
+        {
+          notifyCharacteristic = service->getCharacteristic(NimBLEUUID((uint16_t)0xFFE1));
+          writeCharacteristic = notifyCharacteristic;
+        }
+        else
+        {
+          notifyCharacteristic = service->getCharacteristic(NimBLEUUID((uint16_t)0xFFF1));
+          writeCharacteristic = service->getCharacteristic(NimBLEUUID((uint16_t)0xFFF2));
+        }
+      }
+      if (!notifyCharacteristic || !writeCharacteristic || !notifyCharacteristic->canNotify() || !writeCharacteristic->canWrite() || !notifyCharacteristic->subscribe(true, bmsNotifyCallback, false))
+      {
+        client->disconnect();
+        NimBLEDevice::deleteClient(client);
+        client = nullptr;
+        notifyCharacteristic = nullptr;
+        writeCharacteristic = nullptr;
+        portENTER_CRITICAL(&bmsBleMux);
+        copyString(bmsBleSnapshot.state, sizeof(bmsBleSnapshot.state), "GATT unsupported");
+        portEXIT_CRITICAL(&bmsBleMux);
+        vTaskDelay(pdMS_TO_TICKS(2500));
+        continue;
+      }
+
+      connectedModel = control.model;
+      copyString(connectedAddress, sizeof(connectedAddress), control.address);
+      connectedAddressType = control.addressType;
+      portENTER_CRITICAL(&bmsBleMux);
+      bmsNotifyFrameLength = 0;
+      bmsReceivedCellFrames = 0;
+      bmsCellFrameBase = -1;
+      jkFrameLength = 0;
+      jkHeaderMatch = 0;
+      activeBmsBleModel = control.model;
+      bmsBleSnapshot.connected = true;
+      copyString(bmsBleSnapshot.state, sizeof(bmsBleSnapshot.state), "connected");
+      copyString(bmsBleSnapshot.address, sizeof(bmsBleSnapshot.address), control.address);
+      portEXIT_CRITICAL(&bmsBleMux);
+      if (control.model == BMS_BLE_MODEL_JKONG)
+      {
+        requestJkCommand(writeCharacteristic, 0x96);
+        vTaskDelay(pdMS_TO_TICKS(150));
+        requestJkCommand(writeCharacteristic, 0x97);
+      }
+      else
+      {
+        requestDalyCommand(writeCharacteristic, 0x90);
+        requestDalyCommand(writeCharacteristic, 0x92);
+        requestDalyCommand(writeCharacteristic, 0x94);
+        requestDalyCommand(writeCharacteristic, 0x95);
+      }
+      lastDalyRequestMs = millis();
+    }
+
+    if (client && client->isConnected() && control.model == BMS_BLE_MODEL_DALY && millis() - lastDalyRequestMs >= 2500)
+    {
+      requestDalyCommand(writeCharacteristic, 0x90);
+      requestDalyCommand(writeCharacteristic, 0x92);
+      requestDalyCommand(writeCharacteristic, 0x94);
+      requestDalyCommand(writeCharacteristic, 0x95);
+      lastDalyRequestMs = millis();
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
+
+void monitorTask(void *)
+{
+  NimBLEClient *client = nullptr;
+  NimBLERemoteCharacteristic *notifyCharacteristic = nullptr;
+  NimBLERemoteCharacteristic *writeCharacteristic = nullptr;
+  char connectedAddress[18] = "";
+  uint8_t connectedAddressType = 0;
+
+  while (true)
+  {
+    const MonitorControl control = getMonitorControl();
+    const bool scanning = isDalyBleScanRunning();
+
+    const bool addressChanged = strcmp(control.address, connectedAddress) != 0 || control.addressType != connectedAddressType;
+    if (!control.enabled || control.address[0] == '\0' || scanning || addressChanged || (client && !client->isConnected()))
+    {
+      if (client)
+      {
+        if (client->isConnected())
+        {
+          client->disconnect();
+        }
+        NimBLEDevice::deleteClient(client);
+        client = nullptr;
+        notifyCharacteristic = nullptr;
+        writeCharacteristic = nullptr;
+        connectedAddress[0] = '\0';
+      }
+
+      if (!control.enabled)
+      {
+        setMonitorState("disabled", false);
+        portENTER_CRITICAL(&monitorMux);
+        monitorSnapshot.cellsValid = false;
+        monitorSnapshot.balanceRawValid = false;
+        monitorSnapshot.cellCount = 0;
+        monitorSnapshot.cellFrameMask = 0;
+        monitorSnapshot.lastResponseCommand = 0;
+        monitorSnapshot.responseCount = 0;
+        memset(monitorSnapshot.cellMillivolts, 0, sizeof(monitorSnapshot.cellMillivolts));
+        memset(monitorSnapshot.balanceRaw, 0, sizeof(monitorSnapshot.balanceRaw));
+        portEXIT_CRITICAL(&monitorMux);
+      }
+      else if (control.address[0] == '\0')
+      {
+        setMonitorState("select a device", false);
+      }
+      else if (scanning)
+      {
+        setMonitorState("scanning", false);
+      }
+      else
+      {
+        setMonitorState("connecting", false);
+      }
+
+      if (control.enabled && control.address[0] != '\0' && !scanning)
+      {
+        NimBLEAddress address(std::string(control.address), control.addressType);
+        client = NimBLEDevice::createClient(address);
+        if (!client || !client->connect(address))
+        {
+          if (client)
+          {
+            NimBLEDevice::deleteClient(client);
+            client = nullptr;
+          }
+          setMonitorState("connect failed", false);
+          vTaskDelay(pdMS_TO_TICKS(3000));
+          continue;
+        }
+
+        NimBLERemoteService *service = client->getService(NimBLEUUID((uint16_t)0xFFF0));
+        if (service)
+        {
+          notifyCharacteristic = service->getCharacteristic(NimBLEUUID((uint16_t)0xFFF1));
+          writeCharacteristic = service->getCharacteristic(NimBLEUUID((uint16_t)0xFFF2));
+        }
+        if (!notifyCharacteristic || !writeCharacteristic || !notifyCharacteristic->canNotify() || !writeCharacteristic->canWrite())
+        {
+          client->disconnect();
+          NimBLEDevice::deleteClient(client);
+          client = nullptr;
+          notifyCharacteristic = nullptr;
+          writeCharacteristic = nullptr;
+          setMonitorState("GATT unsupported", false);
+          vTaskDelay(pdMS_TO_TICKS(3000));
+          continue;
+        }
+        if (!notifyCharacteristic->subscribe(true, notifyCallback, false))
+        {
+          client->disconnect();
+          NimBLEDevice::deleteClient(client);
+          client = nullptr;
+          notifyCharacteristic = nullptr;
+          writeCharacteristic = nullptr;
+          setMonitorState("notify failed", false);
+          vTaskDelay(pdMS_TO_TICKS(3000));
+          continue;
+        }
+
+        copyString(connectedAddress, sizeof(connectedAddress), control.address);
+        connectedAddressType = control.addressType;
+        portENTER_CRITICAL(&monitorMux);
+        copyString(monitorSnapshot.address, sizeof(monitorSnapshot.address), control.address);
+        portEXIT_CRITICAL(&monitorMux);
+        setMonitorState("connected", true);
+      }
+
+      if (!control.enabled || control.address[0] == '\0' || scanning)
+      {
+        vTaskDelay(pdMS_TO_TICKS(200));
+        continue;
+      }
+    }
+
+    static uint32_t lastCellRequestMs = 0;
+    static uint32_t lastBalanceRequestMs = 0;
+    const uint32_t now = millis();
+    if (client && client->isConnected() && writeCharacteristic)
+    {
+      if (now - lastCellRequestMs >= 2000)
+      {
+        portENTER_CRITICAL(&monitorMux);
+        receivedCellFrames = 0;
+        monitorSnapshot.cellFrameMask = 0;
+        portEXIT_CRITICAL(&monitorMux);
+        if (!requestDalyCommand(writeCharacteristic, 0x95))
+        {
+          setMonitorState("write failed", false);
+        }
+        lastCellRequestMs = now;
+      }
+      if (now - lastBalanceRequestMs >= 3000)
+      {
+        if (!requestDalyCommand(writeCharacteristic, 0x97))
+        {
+          setMonitorState("write failed", false);
+        }
+        lastBalanceRequestMs = now;
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
+} // namespace
+
+void initDalyBleScan()
+{
+  NimBLEDevice::init("");
+  scanner = NimBLEDevice::getScan();
+  scanner->setActiveScan(true);
+  scanner->setInterval(100);
+  scanner->setWindow(80);
+
+  monitorSnapshot.enabled = true;
+  copyString(monitorSnapshot.state, sizeof(monitorSnapshot.state), "select a device");
+  copyString(bmsBleSnapshot.state, sizeof(bmsBleSnapshot.state), "disabled");
+  portENTER_CRITICAL(&scanStateMux);
+  scanState.initialized = true;
+  portEXIT_CRITICAL(&scanStateMux);
+
+  xTaskCreate(monitorTask, "daly_ble_monitor", 6144, nullptr, 1, nullptr);
+  xTaskCreate(bmsMonitorTask, "bms_ble_monitor", 8192, nullptr, 1, nullptr);
+}
+
+void configureDalyBleMonitor(bool enabled, const char *address, uint8_t addressType)
+{
+  portENTER_CRITICAL(&monitorMux);
+  monitorControl.enabled = enabled;
+  copyString(monitorControl.address, sizeof(monitorControl.address), address);
+  monitorControl.addressType = addressType;
+  monitorSnapshot.enabled = enabled;
+  copyString(monitorSnapshot.address, sizeof(monitorSnapshot.address), address);
+  if (!enabled)
+  {
+    copyString(monitorSnapshot.state, sizeof(monitorSnapshot.state), "disabled");
+  }
+  portEXIT_CRITICAL(&monitorMux);
+}
+
+void configureBmsBleMonitor(uint8_t model, const char *address, uint8_t addressType)
+{
+  if (model != BMS_BLE_MODEL_DALY && model != BMS_BLE_MODEL_JKONG)
+    model = BMS_BLE_MODEL_NONE;
+  portENTER_CRITICAL(&bmsBleMux);
+  bmsMonitorControl.model = model;
+  copyString(bmsMonitorControl.address, sizeof(bmsMonitorControl.address), address);
+  bmsMonitorControl.addressType = addressType;
+  bmsBleSnapshot.enabled = model != BMS_BLE_MODEL_NONE;
+  copyString(bmsBleSnapshot.address, sizeof(bmsBleSnapshot.address), address);
+  if (model == BMS_BLE_MODEL_NONE)
+    copyString(bmsBleSnapshot.state, sizeof(bmsBleSnapshot.state), "disabled");
+  else if (address == nullptr || address[0] == '\0')
+    copyString(bmsBleSnapshot.state, sizeof(bmsBleSnapshot.state), "select a device");
+  portEXIT_CRITICAL(&bmsBleMux);
+}
+
+bool startDalyBleScan()
+{
+  portENTER_CRITICAL(&scanStateMux);
+  const bool initialized = scanState.initialized;
+  const bool running = scanState.running;
+  if (initialized && !running)
+  {
+    scanState.running = true;
+    scanState.count = 0;
+  }
+  portEXIT_CRITICAL(&scanStateMux);
+
+  if (!initialized || running)
+  {
+    return false;
+  }
+
+  const BaseType_t created = xTaskCreate(scanTask, "daly_ble_scan", 4096, nullptr, 1, nullptr);
+  if (created != pdPASS)
+  {
+    portENTER_CRITICAL(&scanStateMux);
+    scanState.running = false;
+    portEXIT_CRITICAL(&scanStateMux);
+    return false;
+  }
+  return true;
+}
+
+bool isDalyBleScanRunning()
+{
+  portENTER_CRITICAL(&scanStateMux);
+  const bool running = scanState.running;
+  portEXIT_CRITICAL(&scanStateMux);
+  return running;
+}
+
+uint8_t getDalyBleScanDeviceCount()
+{
+  portENTER_CRITICAL(&scanStateMux);
+  const uint8_t count = scanState.count;
+  portEXIT_CRITICAL(&scanStateMux);
+  return count;
+}
+
+bool getDalyBleScanDevice(uint8_t index, DalyBleScanDevice &device)
+{
+  portENTER_CRITICAL(&scanStateMux);
+  const bool valid = index < scanState.count;
+  if (valid)
+  {
+    device = scanState.devices[index];
+  }
+  portEXIT_CRITICAL(&scanStateMux);
+  return valid;
+}
+
+DalyBleSnapshot getDalyBleSnapshot()
+{
+  portENTER_CRITICAL(&monitorMux);
+  const DalyBleSnapshot snapshot = monitorSnapshot;
+  portEXIT_CRITICAL(&monitorMux);
+  return snapshot;
+}
+
+BmsBleSnapshot getBmsBleSnapshot()
+{
+  portENTER_CRITICAL(&bmsBleMux);
+  const BmsBleSnapshot snapshot = bmsBleSnapshot;
+  portEXIT_CRITICAL(&bmsBleMux);
+  return snapshot;
+}
+
