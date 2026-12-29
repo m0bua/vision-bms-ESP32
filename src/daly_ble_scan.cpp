@@ -53,6 +53,8 @@ struct PendingBalancerSettings
   uint16_t deltaMillivolts = 0;
 };
 
+using PendingDalyBmsSettings = PendingBalancerSettings;
+
 ScanState scanState;
 MonitorControl monitorControl;
 PendingBalancerSettings pendingBalancerSettings;
@@ -60,6 +62,7 @@ DalyBleSnapshot monitorSnapshot = {};
 BmsMonitorControl bmsMonitorControl;
 PendingBmsControl pendingBmsControl;
 PendingJkSettings pendingJkSettings;
+PendingDalyBmsSettings pendingDalyBmsSettings;
 BmsBleSnapshot bmsBleSnapshot = {};
 portMUX_TYPE scanStateMux = portMUX_INITIALIZER_UNLOCKED;
 portMUX_TYPE monitorMux = portMUX_INITIALIZER_UNLOCKED;
@@ -151,17 +154,42 @@ void processDalyFrame(const uint8_t *frame)
   else if (command == 0x97)
   {
     memcpy(monitorSnapshot.balanceRaw, frame + 4, sizeof(monitorSnapshot.balanceRaw));
+    // This DALY active balancer uses the standard 0x97 per-cell balance bitmap.
+    // Keep only the installed 15 cells; the remaining protocol bits are reserved.
+    monitorSnapshot.balancingCellsMask = (uint16_t)frame[4] | ((uint16_t)frame[5] << 8);
+    monitorSnapshot.balanceStateValid = true;
     monitorSnapshot.balanceRawValid = true;
     monitorSnapshot.balanceUpdateMs = millis();
+    monitorSnapshot.balanceStateUpdateMs = monitorSnapshot.balanceUpdateMs;
   }
   else if (command == 0x5F)
   {
+    static bool loggedSettings = false;
+    static uint16_t lastLoggedStartMillivolts = 0;
+    static uint16_t lastLoggedDeltaMillivolts = 0;
     monitorSnapshot.balanceStartMillivolts = (uint16_t)((frame[4] << 8) | frame[5]);
     monitorSnapshot.balanceDeltaMillivolts = (uint16_t)((frame[6] << 8) | frame[7]);
     monitorSnapshot.settingsValid = monitorSnapshot.balanceStartMillivolts >= 1000 && monitorSnapshot.balanceStartMillivolts <= 5000 &&
                                     monitorSnapshot.balanceDeltaMillivolts > 0;
     if (monitorSnapshot.settingsValid)
+    {
       monitorSnapshot.settingsUpdateMs = millis();
+      if (!loggedSettings || lastLoggedStartMillivolts != monitorSnapshot.balanceStartMillivolts ||
+          lastLoggedDeltaMillivolts != monitorSnapshot.balanceDeltaMillivolts)
+      {
+        debugPrintf("[BAL] Settings read-back: start=%u mV delta=%u mV; 0x5F data=%02X %02X %02X %02X %02X %02X %02X %02X",
+                    monitorSnapshot.balanceStartMillivolts, monitorSnapshot.balanceDeltaMillivolts,
+                    frame[4], frame[5], frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
+        loggedSettings = true;
+        lastLoggedStartMillivolts = monitorSnapshot.balanceStartMillivolts;
+        lastLoggedDeltaMillivolts = monitorSnapshot.balanceDeltaMillivolts;
+      }
+    }
+  }
+  else if (command == 0x1F)
+  {
+    debugPrintf("[BAL] 0x1F write response: %02X %02X %02X %02X %02X %02X %02X %02X",
+                frame[4], frame[5], frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
   }
 }
 
@@ -200,6 +228,11 @@ uint32_t readLe32(const uint8_t *data)
   return (uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
 }
 
+uint32_t readBe32(const uint8_t *data)
+{
+  return ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) | ((uint32_t)data[2] << 8) | data[3];
+}
+
 void processBmsDalyFrame(const uint8_t *frame)
 {
   if (!validDalyFrame(frame))
@@ -212,6 +245,17 @@ void processBmsDalyFrame(const uint8_t *frame)
     bmsBleSnapshot.packVoltage = readBe16(frame + 4) / 10.0f;
     bmsBleSnapshot.current = ((int32_t)readBe16(frame + 8) - 30000) / 10.0f;
     bmsBleSnapshot.soc = (uint8_t)(readBe16(frame + 10) / 10U);
+  }
+  else if (command == 0x93)
+  {
+    if (frame[4] <= 2 && frame[5] <= 1 && frame[6] <= 1)
+    {
+      bmsBleSnapshot.dalyOperatingState = frame[4];
+      bmsBleSnapshot.dalyChargeMosOn = frame[5] != 0;
+      bmsBleSnapshot.dalyDischargeMosOn = frame[6] != 0;
+      bmsBleSnapshot.dalyRemainingCapacityMah = readBe32(frame + 8);
+      bmsBleSnapshot.dalyStateValid = true;
+    }
   }
   else if (command == 0x92)
   {
@@ -247,6 +291,40 @@ void processBmsDalyFrame(const uint8_t *frame)
       bmsBleSnapshot.cellsValid = true;
       bmsBleSnapshot.updateMs = millis();
       bmsReceivedCellFrames = 0;
+    }
+  }
+  else if (command == 0x97)
+  {
+    // Newer DALY Smart BMS telemetry reports a single balancing-cell number
+    // in byte 5 (zero means no cell active).
+    const uint8_t cell = frame[5];
+    bmsBleSnapshot.dalyBalancingCell = (cell > 0 && cell <= bmsBleSnapshot.cellCount) ? cell : 0;
+    bmsBleSnapshot.dalyBalanceStateValid = cell == 0 || (cell <= bmsBleSnapshot.cellCount && bmsBleSnapshot.cellCount > 0);
+    if (bmsBleSnapshot.dalyBalancingCell)
+    {
+      bmsBleSnapshot.dalyLastBalancingCell = bmsBleSnapshot.dalyBalancingCell;
+      bmsBleSnapshot.dalyLastBalancingCellAtMs = millis();
+    }
+    bmsBleSnapshot.dalyBalanceUpdateMs = millis();
+  }
+  else if (command == 0x9A)
+  {
+    bmsBleSnapshot.dalyBalanceCurrentMa = readBe16(frame + 4);
+    bmsBleSnapshot.dalyBalanceCurrentValid = true;
+    bmsBleSnapshot.dalyBalanceUpdateMs = millis();
+  }
+  else if (command == 0x5F)
+  {
+    const uint16_t start = readBe16(frame + 4);
+    const uint16_t delta = readBe16(frame + 6);
+    if (start >= 1000 && start <= 5000 && delta > 0 && delta <= 1000)
+    {
+      bmsBleSnapshot.dalyBalanceStartMillivolts = start;
+      bmsBleSnapshot.dalyBalanceDeltaMillivolts = delta;
+      bmsBleSnapshot.dalySettingsValid = true;
+      bmsBleSnapshot.dalySettingsUpdateMs = millis();
+      if (bmsBleSnapshot.dalySettingsWriteStatus == 1)
+        bmsBleSnapshot.dalySettingsWriteStatus = start == bmsBleSnapshot.dalySettingsWriteStartMillivolts && delta == bmsBleSnapshot.dalySettingsWriteDeltaMillivolts ? 2 : 3;
     }
   }
 }
@@ -467,7 +545,12 @@ bool requestDalyBalancerSettings(NimBLERemoteCharacteristic *writer, uint16_t st
                          0, 0, 0, 0, 0};
   for (uint8_t i = 0; i < 12; ++i)
     request[12] += request[i];
-  return writer->writeValue(request, sizeof(request), false);
+  const bool accepted = writer->writeValue(request, sizeof(request), false);
+  debugPrintf("[BAL] 0x1F write %s: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+              accepted ? "accepted" : "failed",
+              request[0], request[1], request[2], request[3], request[4], request[5], request[6],
+              request[7], request[8], request[9], request[10], request[11], request[12]);
+  return accepted;
 }
 
 BmsMonitorControl getBmsMonitorControl()
@@ -546,6 +629,7 @@ void bmsMonitorTask(void *)
   uint32_t lastJkRequestMs = 0;
   uint32_t jkFrameCountAtConnect = 0;
   uint8_t lastJkSettingLogStatus = 0;
+  uint8_t lastDalySettingLogStatus = 0;
 
   while (true)
   {
@@ -690,6 +774,12 @@ void bmsMonitorTask(void *)
         memset(bmsBleSnapshot.supportedCommands, 0, sizeof(bmsBleSnapshot.supportedCommands));
         lastJkSettingLogStatus = 0;
       }
+      else
+      {
+        bmsBleSnapshot.dalySettingsValid = false;
+        bmsBleSnapshot.dalySettingsWriteStatus = 0;
+        lastDalySettingLogStatus = 0;
+      }
       jkFrameCountAtConnect = bmsBleSnapshot.frameCount;
       portEXIT_CRITICAL(&bmsBleMux);
       if (control.model == BMS_BLE_MODEL_JKONG)
@@ -706,9 +796,20 @@ void bmsMonitorTask(void *)
       else
       {
         requestDalyCommand(writeCharacteristic, 0x90);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        requestDalyCommand(writeCharacteristic, 0x93);
+        vTaskDelay(pdMS_TO_TICKS(120));
         requestDalyCommand(writeCharacteristic, 0x92);
+        vTaskDelay(pdMS_TO_TICKS(120));
         requestDalyCommand(writeCharacteristic, 0x94);
+        vTaskDelay(pdMS_TO_TICKS(120));
         requestDalyCommand(writeCharacteristic, 0x95);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        requestDalyCommand(writeCharacteristic, 0x97);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        requestDalyCommand(writeCharacteristic, 0x9A);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        requestDalyCommand(writeCharacteristic, 0x5F);
       }
       lastDalyRequestMs = millis();
     }
@@ -716,9 +817,20 @@ void bmsMonitorTask(void *)
     if (client && client->isConnected() && control.model == BMS_BLE_MODEL_DALY && millis() - lastDalyRequestMs >= 2500)
     {
       requestDalyCommand(writeCharacteristic, 0x90);
+      vTaskDelay(pdMS_TO_TICKS(120));
+      requestDalyCommand(writeCharacteristic, 0x93);
+      vTaskDelay(pdMS_TO_TICKS(120));
       requestDalyCommand(writeCharacteristic, 0x92);
+      vTaskDelay(pdMS_TO_TICKS(120));
       requestDalyCommand(writeCharacteristic, 0x94);
+      vTaskDelay(pdMS_TO_TICKS(120));
       requestDalyCommand(writeCharacteristic, 0x95);
+      vTaskDelay(pdMS_TO_TICKS(120));
+      requestDalyCommand(writeCharacteristic, 0x97);
+      vTaskDelay(pdMS_TO_TICKS(120));
+      requestDalyCommand(writeCharacteristic, 0x9A);
+      vTaskDelay(pdMS_TO_TICKS(120));
+      requestDalyCommand(writeCharacteristic, 0x5F);
       lastDalyRequestMs = millis();
     }
     if (client && client->isConnected() && control.model == BMS_BLE_MODEL_JKONG &&
@@ -771,6 +883,47 @@ void bmsMonitorTask(void *)
       portENTER_CRITICAL(&bmsBleMux);
       bmsBleSnapshot.settingsWriteStatus = 5;
       portEXIT_CRITICAL(&bmsBleMux);
+    }
+    PendingDalyBmsSettings requestedDalySettings = {};
+    portENTER_CRITICAL(&bmsBleMux);
+    if (pendingDalyBmsSettings.pending)
+    {
+      requestedDalySettings = pendingDalyBmsSettings;
+      pendingDalyBmsSettings.pending = false;
+    }
+    portEXIT_CRITICAL(&bmsBleMux);
+    if (requestedDalySettings.pending && client && client->isConnected() && control.model == BMS_BLE_MODEL_DALY && writeCharacteristic)
+    {
+      const bool accepted = requestDalyBalancerSettings(writeCharacteristic, requestedDalySettings.startMillivolts, requestedDalySettings.deltaMillivolts);
+      portENTER_CRITICAL(&bmsBleMux);
+      bmsBleSnapshot.dalySettingsWriteStatus = accepted ? 1 : 4;
+      bmsBleSnapshot.dalySettingsWriteStartMillivolts = requestedDalySettings.startMillivolts;
+      bmsBleSnapshot.dalySettingsWriteDeltaMillivolts = requestedDalySettings.deltaMillivolts;
+      bmsBleSnapshot.dalySettingsWriteStartedMs = millis();
+      portEXIT_CRITICAL(&bmsBleMux);
+    }
+    else if (requestedDalySettings.pending)
+    {
+      portENTER_CRITICAL(&bmsBleMux);
+      bmsBleSnapshot.dalySettingsWriteStatus = 4;
+      portEXIT_CRITICAL(&bmsBleMux);
+    }
+    portENTER_CRITICAL(&bmsBleMux);
+    if (control.model == BMS_BLE_MODEL_DALY && bmsBleSnapshot.dalySettingsWriteStatus == 1 && millis() - bmsBleSnapshot.dalySettingsWriteStartedMs > 15000UL)
+      bmsBleSnapshot.dalySettingsWriteStatus = 5;
+    const uint8_t dalySettingStatus = bmsBleSnapshot.dalySettingsWriteStatus;
+    portEXIT_CRITICAL(&bmsBleMux);
+    if (dalySettingStatus != lastDalySettingLogStatus)
+    {
+      if (dalySettingStatus == 2)
+        debugPrintf("[BMS] DALY balance settings read-back confirmed");
+      else if (dalySettingStatus == 3)
+        debugPrintf("[BMS] DALY balance settings read-back mismatch");
+      else if (dalySettingStatus == 4)
+        debugPrintf("[BMS] DALY balance settings write failed");
+      else if (dalySettingStatus == 5)
+        debugPrintf("[BMS] DALY balance settings read-back timed out");
+      lastDalySettingLogStatus = dalySettingStatus;
     }
     portENTER_CRITICAL(&bmsBleMux);
     if (bmsBleSnapshot.settingsWriteStatus == 2 && millis() - bmsBleSnapshot.settingsWriteStartedMs > 5000)
@@ -939,7 +1092,7 @@ void monitorTask(void *)
         }
         lastCellRequestMs = now;
       }
-      if (now - lastBalanceRequestMs >= 3000)
+      if (now - lastBalanceRequestMs >= 1500)
       {
         if (!requestDalyCommand(writeCharacteristic, 0x97))
         {
@@ -1144,6 +1297,25 @@ bool queueDalyBalancerSettings(uint16_t startMillivolts, uint16_t deltaMillivolt
     pendingBalancerSettings.deltaMillivolts = deltaMillivolts;
   }
   portEXIT_CRITICAL(&monitorMux);
+  return connected && available;
+}
+
+bool queueDalyBmsSettings(uint16_t startMillivolts, uint16_t deltaMillivolts)
+{
+  portENTER_CRITICAL(&bmsBleMux);
+  const bool connected = bmsBleSnapshot.connected && bmsMonitorControl.model == BMS_BLE_MODEL_DALY;
+  const bool available = !pendingDalyBmsSettings.pending && bmsBleSnapshot.dalySettingsWriteStatus != 1;
+  if (connected && available)
+  {
+    pendingDalyBmsSettings.pending = true;
+    pendingDalyBmsSettings.startMillivolts = startMillivolts;
+    pendingDalyBmsSettings.deltaMillivolts = deltaMillivolts;
+    bmsBleSnapshot.dalySettingsWriteStatus = 1;
+    bmsBleSnapshot.dalySettingsWriteStartMillivolts = startMillivolts;
+    bmsBleSnapshot.dalySettingsWriteDeltaMillivolts = deltaMillivolts;
+    bmsBleSnapshot.dalySettingsWriteStartedMs = millis();
+  }
+  portEXIT_CRITICAL(&bmsBleMux);
   return connected && available;
 }
 

@@ -476,9 +476,13 @@ __UI_SHARED_JS__
         grid.appendChild(el);
       });
     }
+    let refreshInFlight = false;
     async function refresh() {
+      if (refreshInFlight) return;
+      refreshInFlight = true;
       try {
         const res = await fetch('/json', { cache: 'no-store' });
+        if (!res.ok) throw new Error('Telemetry request failed');
         const data = await res.json();
         const system = data.system || {};
         const status = data.status || {};
@@ -520,6 +524,35 @@ __UI_SHARED_JS__
         setText('cellMax', fmt(cells.max_v || 0, 3) + ' V');
         setText('cellDelta', fmt(cells.delta_v || 0, 3) + ' V');
         const bmsSettings = data.bms || {};
+        const dalyInfo = byId('dalyBalanceInfo');
+        if (dalyInfo) {
+          const supported = bmsSettings.model === 'daly';
+          const hasData = bmsSettings.daly_state_valid || bmsSettings.daly_balance_state_valid || bmsSettings.daly_balance_current_valid;
+          dalyInfo.style.display = supported && hasData ? '' : 'none';
+          if (supported) {
+            const states = ['Idle', 'Charging', 'Discharging'];
+            setText('dalyOperatingState', bmsSettings.daly_state_valid ? (states[Number(bmsSettings.daly_operating_state)] || 'Unknown') : '-');
+            setText('dalyMosState', bmsSettings.daly_state_valid ? ('Charge ' + (bmsSettings.daly_charge_mos_on ? 'ON' : 'OFF') + ' · Discharge ' + (bmsSettings.daly_discharge_mos_on ? 'ON' : 'OFF')) : '-');
+            setText('dalyBalancingState', bmsSettings.daly_balance_state_valid ? (Number(bmsSettings.daly_balancing_cell) ? 'Active · cell ' + bmsSettings.daly_balancing_cell : bmsSettings.daly_recent_balance_valid ? 'Recently active · cell ' + bmsSettings.daly_recent_balance_cell : 'Not active') : '-');
+            setText('dalyBalanceCurrent', bmsSettings.daly_balance_current_valid ? (Number(bmsSettings.daly_balance_current_ma) / 1000).toFixed(3) + ' A' : '-');
+          }
+        }
+        const dalySettings = byId('dalySettings');
+        if (dalySettings) {
+          const available = bmsSettings.model === 'daly' && bmsSettings.daly_settings_valid;
+          dalySettings.style.display = available ? '' : 'none';
+          const start = byId('dalyBmsStartMv');
+          const delta = byId('dalyBmsDeltaMv');
+          if (available && start && delta) {
+            if (document.activeElement !== start) start.value = bmsSettings.daly_balance_start_mv;
+            if (document.activeElement !== delta) delta.value = bmsSettings.daly_balance_delta_mv;
+          }
+          const status = byId('dalySettingsStatus');
+          if (status) {
+            const writeState = Number(bmsSettings.daly_settings_write_status || 0);
+            status.textContent = writeState === 1 ? 'Waiting for BMS read-back…' : writeState === 2 ? 'BMS confirmed these limits.' : writeState === 3 ? 'Read-back differs from the requested limits.' : writeState === 4 ? 'BMS did not accept the write.' : writeState === 5 ? 'No read-back confirmation received.' : '';
+          }
+        }
         const settingsContainer = byId('jkSettingsFields');
         const settingsMessage = byId('jkSettingsMessage');
         if (settingsContainer && settingsMessage && bmsSettings.settings_valid && bmsSettings.device_info_valid) {
@@ -598,10 +631,27 @@ __UI_SHARED_JS__
       } catch (e) {
         setText('pollState', 'offline');
         byId('pollState').className = 'pill offline';
+      } finally {
+        refreshInFlight = false;
       }
     }
     refresh();
-    setInterval(refresh, 1000);
+    setInterval(refresh, 1500);
+    const dalySettingsForm = byId('dalySettingsForm');
+    if (dalySettingsForm) dalySettingsForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!dalySettingsForm.reportValidity()) return;
+      const button = dalySettingsForm.querySelector('button[type="submit"]');
+      const status = byId('dalySettingsStatus');
+      button.disabled = true;
+      status.textContent = 'Sending limits…';
+      try {
+        const response = await fetch('/bms/daly-settings', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:new URLSearchParams({start_mv:byId('dalyBmsStartMv').value, delta_mv:byId('dalyBmsDeltaMv').value})});
+        const result = await response.json();
+        status.textContent = result.error || result.message || 'Request failed.';
+      } catch (error) { status.textContent = 'Could not send limits.'; }
+      button.disabled = false;
+    });
     document.querySelectorAll('[data-bms-control]').forEach((button) => {
       button.addEventListener('click', async () => {
         const enabled = button.dataset.enabled === '1';
@@ -706,9 +756,13 @@ extern const char BALANCER_HTML[] PROGMEM = R"rawliteral(
     .cell.good{border-color:var(--ok)} .cell.warn{border-color:var(--warn)} .cell.bad{border-color:var(--bad)}
     .cell-name{color:var(--muted);font-size:12px}.cell-voltage{font-weight:700;margin-top:5px}
     .cell-delta{color:var(--muted);font-size:11px;margin-top:4px}
+    .settings-form{margin-top:10px;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--panel2)}
+    .settings-form .form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:12px}
+    .settings-form label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:13px}
+    .settings-form input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel);color:var(--text);font:inherit}
     .tech summary{cursor:pointer;font-weight:700}.tech[open] summary{margin-bottom:12px}
     @media(max-width:700px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-cells{grid-template-columns:repeat(3,minmax(0,1fr))}}
-    @media(max-width:500px){.hero{flex-direction:column;align-items:flex-start}.grid-cells{grid-template-columns:repeat(2,minmax(0,1fr))}}
+    @media(max-width:500px){.hero{flex-direction:column;align-items:flex-start}.grid-cells{grid-template-columns:repeat(2,minmax(0,1fr))}.settings-form .form-grid{grid-template-columns:1fr}}
   </style>
 </head>
 <body>
@@ -731,10 +785,12 @@ extern const char BALANCER_HTML[] PROGMEM = R"rawliteral(
         <div class="stat"><div class="label">Minimum cell</div><div class="value" id="minCell">-</div></div>
         <div class="stat"><div class="label">Maximum cell</div><div class="value" id="maxCell">-</div></div>
         <div class="stat"><div class="label">Cells</div><div class="value" id="cellCount">-</div></div>
+        <div class="stat"><div class="label">Balancing</div><div class="value" id="balanceState">-</div></div>
       </div>
       <div class="grid-cells" id="cellGrid"></div>
     </div>
     __BALANCER_TECHNICAL__
+    __BALANCER_SETTINGS__
   </div>
   __BUILD_BADGE__
   <script>
@@ -744,6 +800,21 @@ __UI_SHARED_JS__
       setText('deviceAddress', data.address || 'No device selected');
       setText('balanceRaw', data.balance_raw_valid ? data.balance_raw_hex : 'No 0x97 response yet');
       setText('balanceAge', data.balance_raw_valid ? Math.floor(data.balance_age_ms / 1000) + ' s' : '-');
+      const balanceCells = Array.isArray(data.balancing_cells) ? data.balancing_cells : [];
+      setText('balanceState', data.balance_state_valid ? (balanceCells.length ? 'Active · cells ' + balanceCells.join(', ') : 'Not active') : '-');
+      const settings = byId('balancerSettings');
+      if (settings) {
+        const available = data.connected && data.settings_valid && Number(data.settings_age_ms || 0) < 15000;
+        settings.style.display = available ? '' : 'none';
+        const start = byId('balancerStartMv');
+        const delta = byId('balancerDeltaMv');
+        if (available && start && delta) {
+          if (document.activeElement !== start) start.value = data.balance_start_mv;
+          if (document.activeElement !== delta) delta.value = data.balance_delta_mv;
+        }
+        const status = byId('balancerSettingsStatus');
+        if (status) status.textContent = data.write_status === 'pending' ? 'Waiting for device read-back…' : data.write_status === 'confirmed' ? 'Device confirmed the values.' : data.write_status === 'mismatch' ? 'Read-back differs from the requested values.' : data.write_status === 'timeout' ? 'No read-back confirmation received.' : '';
+      }
       const lastCommand = Number(data.last_response_command || 0);
       const frameMask = Number(data.cell_frame_mask || 0);
       const receivedFrames = [0, 1, 2, 3, 4].filter((index) => frameMask & (1 << index)).map((index) => index + 1).join(',') || 'none';
@@ -800,6 +871,20 @@ __UI_SHARED_JS__
     }
     refresh();
     setInterval(refresh, 1500);
+    const settingsForm = byId('balancerSettingsForm');
+    if (settingsForm) settingsForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const button = settingsForm.querySelector('button[type="submit"]');
+      const status = byId('balancerSettingsStatus');
+      button.disabled = true;
+      status.textContent = 'Sending settings…';
+      try {
+        const response = await fetch('/daly/settings', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:new URLSearchParams({start_mv:byId('balancerStartMv').value, delta_mv:byId('balancerDeltaMv').value})});
+        const result = await response.json();
+        status.textContent = result.error || result.message || 'Request failed.';
+      } catch (error) { status.textContent = 'Could not send settings.'; }
+      button.disabled = false;
+    });
   </script>
 </body>
 </html>

@@ -206,6 +206,26 @@ struct BmsSnapshot
   uint16_t cycles = 0;
   uint16_t reservedStatus = 0;
   uint16_t cellCount = 0;
+  bool dalyStateValid = false;
+  uint8_t dalyOperatingState = 0;
+  bool dalyChargeMosOn = false;
+  bool dalyDischargeMosOn = false;
+  uint32_t dalyRemainingCapacityMah = 0;
+  bool dalyBalanceStateValid = false;
+  uint8_t dalyBalancingCell = 0;
+  uint8_t dalyLastBalancingCell = 0;
+  uint32_t dalyLastBalancingCellAtMs = 0;
+  bool dalyBalanceCurrentValid = false;
+  uint16_t dalyBalanceCurrentMa = 0;
+  uint32_t dalyBalanceUpdateMs = 0;
+  bool dalySettingsValid = false;
+  uint16_t dalyBalanceStartMillivolts = 0;
+  uint16_t dalyBalanceDeltaMillivolts = 0;
+  uint32_t dalySettingsUpdateMs = 0;
+  uint8_t dalySettingsWriteStatus = 0;
+  uint16_t dalySettingsWriteStartMillivolts = 0;
+  uint16_t dalySettingsWriteDeltaMillivolts = 0;
+  uint32_t dalySettingsWriteStartedMs = 0;
   float cellVolts[32] = {0.0f};
   float minCellV = 0.0f;
   float maxCellV = 0.0f;
@@ -243,6 +263,7 @@ String buildBadgeHtml();
 void handleFirmwareUpdate();
 void handleFirmwareUpdateUpload();
 void handleBmsControl();
+void handleDalyBmsSettings();
 void handleJkBalancerSettings();
 
 uint8_t configuredBmsBleModel()
@@ -2163,6 +2184,24 @@ bool requestDalyUartFrame(uint8_t command, uint8_t *frame)
   return checksum == frame[12];
 }
 
+bool sendDalyBmsSettings(uint16_t startMillivolts, uint16_t deltaMillivolts)
+{
+  uint8_t request[13] = {0xA5, 0x80, 0x1F, 0x08,
+                         (uint8_t)(startMillivolts >> 8), (uint8_t)startMillivolts,
+                         (uint8_t)(deltaMillivolts >> 8), (uint8_t)deltaMillivolts,
+                         0, 0, 0, 0, 0};
+  for (uint8_t i = 0; i < 12; ++i)
+    request[12] += request[i];
+  while (BMS_SERIAL.available()) BMS_SERIAL.read();
+  digitalWrite(cfg.bmsDePin, HIGH);
+  delayMicroseconds(50);
+  BMS_SERIAL.write(request, sizeof(request));
+  BMS_SERIAL.flush();
+  delayMicroseconds(50);
+  digitalWrite(cfg.bmsDePin, LOW);
+  return true;
+}
+
 bool readDalyUartResponseFrame(uint8_t command, uint8_t *frame, uint32_t timeoutMs)
 {
   size_t received = 0;
@@ -2255,6 +2294,54 @@ bool requestDalyWiredBms()
       return false;
     }
   }
+  if (requestDalyUartFrame(0x93, frame) && frame[4] <= 2 && frame[5] <= 1 && frame[6] <= 1)
+  {
+    bms.dalyOperatingState = frame[4];
+    bms.dalyChargeMosOn = frame[5] != 0;
+    bms.dalyDischargeMosOn = frame[6] != 0;
+    bms.dalyRemainingCapacityMah = ((uint32_t)frame[8] << 24) | ((uint32_t)frame[9] << 16) | ((uint32_t)frame[10] << 8) | frame[11];
+    bms.dalyStateValid = true;
+  }
+  if (requestDalyUartFrame(0x97, frame))
+  {
+    const uint8_t cell = frame[5];
+    bms.dalyBalancingCell = cell > 0 && cell <= cellCount ? cell : 0;
+    bms.dalyBalanceStateValid = cell == 0 || (cell <= cellCount && cellCount > 0);
+    if (bms.dalyBalancingCell)
+    {
+      bms.dalyLastBalancingCell = bms.dalyBalancingCell;
+      bms.dalyLastBalancingCellAtMs = millis();
+    }
+    bms.dalyBalanceUpdateMs = millis();
+  }
+  if (requestDalyUartFrame(0x9A, frame))
+  {
+    bms.dalyBalanceCurrentMa = readBmsBe16(frame + 4);
+    bms.dalyBalanceCurrentValid = true;
+    bms.dalyBalanceUpdateMs = millis();
+  }
+  if (requestDalyUartFrame(0x5F, frame))
+  {
+    const uint16_t start = readBmsBe16(frame + 4);
+    const uint16_t delta = readBmsBe16(frame + 6);
+    if (start >= 1000 && start <= 5000 && delta > 0 && delta <= 1000)
+    {
+      bms.dalyBalanceStartMillivolts = start;
+      bms.dalyBalanceDeltaMillivolts = delta;
+      bms.dalySettingsValid = true;
+      bms.dalySettingsUpdateMs = millis();
+      if (bms.dalySettingsWriteStatus == 1)
+      {
+        bms.dalySettingsWriteStatus = start == bms.dalySettingsWriteStartMillivolts && delta == bms.dalySettingsWriteDeltaMillivolts ? 2 : 3;
+        if (bms.dalySettingsWriteStatus == 2)
+          debugPrintf("[BMS] DALY balance limits read-back confirmed");
+        else
+          debugPrintf("[BMS] DALY balance limits read-back mismatch: got %u mV / %u mV", start, delta);
+      }
+    }
+  }
+  if (bms.dalySettingsWriteStatus == 1 && millis() - bms.dalySettingsWriteStartedMs > 15000UL)
+    bms.dalySettingsWriteStatus = 5;
   bms.packV = roundTo2(packVoltage);
   bms.current = roundTo2(current);
   bms.soc = soc;
@@ -2426,6 +2513,72 @@ void sendHtmlWithInsertion(const String &html, const char *marker, const String 
   server.sendContent(html.substring(markerPosition + (int)strlen(marker)));
 }
 
+struct HtmlReplacement
+{
+  const char *marker;
+  const String *value;
+};
+
+const char *findProgmemMarker(const char *cursor, const char *marker)
+{
+  const size_t markerLength = strlen(marker);
+  for (const char *candidate = cursor; pgm_read_byte(candidate) != 0; ++candidate)
+  {
+    if (pgm_read_byte(candidate) != (uint8_t)marker[0])
+      continue;
+    size_t matched = 1;
+    while (matched < markerLength && pgm_read_byte(candidate + matched) == (uint8_t)marker[matched])
+      ++matched;
+    if (matched == markerLength)
+      return candidate;
+  }
+  return nullptr;
+}
+
+void sendProgmemHtmlRange(const char *start, size_t length)
+{
+  char chunk[384];
+  while (length > 0)
+  {
+    const size_t chunkLength = min(length, sizeof(chunk));
+    memcpy_P(chunk, start, chunkLength);
+    server.sendContent(chunk, chunkLength);
+    start += chunkLength;
+    length -= chunkLength;
+  }
+}
+
+void sendProgmemHtmlWithReplacements(const char *html, const HtmlReplacement *replacements, size_t replacementCount)
+{
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html", "");
+  const char *cursor = html;
+  while (true)
+  {
+    const char *nextMarker = nullptr;
+    size_t nextReplacement = replacementCount;
+    for (size_t i = 0; i < replacementCount; ++i)
+    {
+      const char *candidate = findProgmemMarker(cursor, replacements[i].marker);
+      if (candidate && (!nextMarker || candidate < nextMarker))
+      {
+        nextMarker = candidate;
+        nextReplacement = i;
+      }
+    }
+    if (!nextMarker)
+    {
+      sendProgmemHtmlRange(cursor, strlen_P(cursor));
+      break;
+    }
+    sendProgmemHtmlRange(cursor, nextMarker - cursor);
+    const String &value = *replacements[nextReplacement].value;
+    if (value.length() > 0)
+      server.sendContent(value.c_str(), value.length());
+    cursor = nextMarker + strlen(replacements[nextReplacement].marker);
+  }
+}
+
 void updateBmsFromBleSnapshot()
 {
   if (!cfg.enableBms)
@@ -2515,15 +2668,7 @@ void handleBms()
     server.send(404, "text/plain", "BMS is disabled");
     return;
   }
-  String html = FPSTR(INDEX_HTML);
-  html.replace("__UI_THEME_BASE_VARS__", String(FPSTR(UI_THEME_BASE_VARS)));
-  html.replace("__UI_SHARED_CSS__", String(FPSTR(UI_SHARED_CSS)));
-  html.replace("__CUSTOM_CSS__", String(cfg.customCss));
   const char *modelLabel = strcmp(cfg.bmsModel, "jkong") == 0 ? "JKong Bluetooth" : (strcmp(cfg.bmsModel, "daly") == 0 ? "DALY Bluetooth BMS" : "Vision V-LFP48100");
-  html.replace("__BMS_MODEL_LABEL__", modelLabel);
-  html.replace("__UI_SHARED_JS__", String(FPSTR(UI_SHARED_JS)));
-  html.replace("__TOP_ACTION__", buildTopNavHtml("bms"));
-  html.replace("__BUILD_BADGE__", buildBadgeHtml());
   String controls;
   if (strcmp(cfg.bmsModel, "jkong") == 0 || strcmp(cfg.bmsModel, "daly") == 0)
   {
@@ -2537,6 +2682,11 @@ void handleBms()
       controls += String("<button class='btn secondary' type='button' data-bms-control='") + items[i] + "' data-enabled='0'>Disable " + labels[i] + "</button>";
     }
     controls += "</div>";
+    if (strcmp(cfg.bmsModel, "daly") == 0)
+    {
+      controls += "<section id='dalyBalanceInfo' class='settings-form' style='display:none'><h3>DALY operating and balancing state</h3><div class='stats'><div class='stat'><div class='label'>Operating</div><div class='value' id='dalyOperatingState'>-</div></div><div class='stat'><div class='label'>MOS</div><div class='value' id='dalyMosState'>-</div></div><div class='stat'><div class='label'>Balancing</div><div class='value' id='dalyBalancingState'>-</div></div><div class='stat'><div class='label'>Balance current</div><div class='value' id='dalyBalanceCurrent'>-</div></div></div></section>";
+      controls += "<section id='dalySettings' class='settings-form' style='display:none'><h3>DALY balancing limits</h3><form id='dalySettingsForm'><div class='form-grid'><label>Balance start voltage (mV)<input id='dalyBmsStartMv' type='number' min='1000' max='5000' step='1' required></label><label>Balance delta (mV)<input id='dalyBmsDeltaMv' type='number' min='1' max='1000' step='1' required></label></div><button class='btn secondary' type='submit'>Save BMS limits</button><div id='dalySettingsStatus' class='muted' style='margin-top:10px'></div></form></section>";
+    }
     if (strcmp(cfg.bmsModel, "jkong") == 0 && strcmp(cfg.bmsTransport, "bluetooth") == 0)
     {
       controls += "<section class='settings-form' style='margin-top:16px'><h3>Supported JK settings</h3><div id='jkSettingsFields' class='jk-settings-grid'></div><div class='muted' id='jkSettingsMessage' style='margin-top:10px'>Waiting for JK model capabilities and settings.</div></section>";
@@ -2549,7 +2699,26 @@ void handleBms()
   technical += String("<div class='card'><h3>Polling and CRC</h3><div>Polls: ") + String(dbg.pollCount) + " | Success: " + String(dbg.successCount) + " | Fail: " + String(dbg.failCount) + " | Last error: " + failReasonText(dbg.lastFailReason) + "</div><div>Last poll: " + String(dbg.lastPollDurationMs) + " ms | Last frame length: " + String(dbg.lastFrameLen) + " | CRC received: " + formatHex16(bms.crcReceived) + " | calculated: " + formatHex16(bms.crcCalculated) + "</div></div>";
   technical += buildDiagRawRegistersHtml() + buildDiagLastBmsFrameHtml() + "</details>";
   technical += controls;
-  sendHtmlWithInsertion(html, "__BMS_TECHNICAL__", technical);
+
+  String themeBaseVars = String(FPSTR(UI_THEME_BASE_VARS));
+  String sharedCss = String(FPSTR(UI_SHARED_CSS));
+  String customCss = String(cfg.customCss);
+  String modelLabelText = String(modelLabel);
+  String sharedJs = String(FPSTR(UI_SHARED_JS));
+  String topAction = buildTopNavHtml("bms");
+  String buildBadge = buildBadgeHtml();
+  const HtmlReplacement replacements[] = {
+      {"__UI_THEME_BASE_VARS__", &themeBaseVars},
+      {"__UI_SHARED_CSS__", &sharedCss},
+      {"__CUSTOM_CSS__", &customCss},
+      {"__BMS_MODEL_LABEL__", &modelLabelText},
+      {"__UI_SHARED_JS__", &sharedJs},
+      {"__TOP_ACTION__", &topAction},
+      {"__BUILD_BADGE__", &buildBadge},
+      {"__BMS_TECHNICAL__", &technical}};
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  server.sendHeader("Pragma", "no-cache");
+  sendProgmemHtmlWithReplacements(INDEX_HTML, replacements, sizeof(replacements) / sizeof(replacements[0]));
 }
 
 void handleBmsControl()
@@ -2601,6 +2770,67 @@ void handleBmsControl()
   String json;
   serializeJson(response, json);
   server.send(sent ? 200 : 409, "application/json", json);
+}
+
+void handleDalyBmsSettings()
+{
+  if (!cfg.enableBms || strcmp(cfg.bmsModel, "daly") != 0)
+  {
+    server.send(503, "application/json", "{\"ok\":false,\"error\":\"DALY BMS settings are unavailable for the selected model.\"}");
+    return;
+  }
+  if (server.method() != HTTP_POST || !server.hasArg("start_mv") || !server.hasArg("delta_mv"))
+  {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Start voltage and delta are required.\"}");
+    return;
+  }
+  const String startText = server.arg("start_mv");
+  const String deltaText = server.arg("delta_mv");
+  char *startEnd = nullptr;
+  char *deltaEnd = nullptr;
+  const long startMv = strtol(startText.c_str(), &startEnd, 10);
+  const long deltaMv = strtol(deltaText.c_str(), &deltaEnd, 10);
+  if (startEnd == startText.c_str() || !startEnd || *startEnd || deltaEnd == deltaText.c_str() || !deltaEnd || *deltaEnd ||
+      startMv < 1000 || startMv > 5000 || deltaMv < 1 || deltaMv > 1000)
+  {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Start voltage must be 1000–5000 mV and delta 1–1000 mV.\"}");
+    return;
+  }
+
+  bool sent = false;
+  if (strcmp(cfg.bmsTransport, "bluetooth") == 0)
+  {
+    const BmsBleSnapshot snapshot = getBmsBleSnapshot();
+    if (!snapshot.dalySettingsValid || millis() - snapshot.dalySettingsUpdateMs > 15000UL)
+    {
+      server.send(409, "application/json", "{\"ok\":false,\"error\":\"Current DALY BMS limits are unavailable.\"}");
+      return;
+    }
+    sent = queueDalyBmsSettings((uint16_t)startMv, (uint16_t)deltaMv);
+  }
+  else
+  {
+    if (!bms.online || !bms.dalySettingsValid || millis() - bms.dalySettingsUpdateMs > 15000UL)
+    {
+      server.send(409, "application/json", "{\"ok\":false,\"error\":\"Current DALY BMS limits are unavailable.\"}");
+      return;
+    }
+    sent = sendDalyBmsSettings((uint16_t)startMv, (uint16_t)deltaMv);
+    if (sent)
+    {
+      bms.dalySettingsWriteStatus = 1;
+      bms.dalySettingsWriteStartMillivolts = (uint16_t)startMv;
+      bms.dalySettingsWriteDeltaMillivolts = (uint16_t)deltaMv;
+      bms.dalySettingsWriteStartedMs = millis();
+    }
+  }
+  if (!sent)
+  {
+    server.send(409, "application/json", "{\"ok\":false,\"error\":\"DALY BMS is disconnected or another write is pending.\"}");
+    return;
+  }
+  debugPrintf("[BMS] DALY balance limits requested: start=%ld mV delta=%ld mV", startMv, deltaMv);
+  server.send(202, "application/json", "{\"ok\":true,\"message\":\"Limits queued; waiting for device read-back.\"}");
 }
 
 void handleJkBalancerSettings()
@@ -2962,7 +3192,9 @@ void handleBalancer()
   html.replace("__CUSTOM_CSS__", String(cfg.customCss));
   html.replace("__TOP_ACTION__", buildTopNavHtml("balancer"));
   html.replace("__BUILD_BADGE__", buildBadgeHtml());
-  String technical = String("<details class='card tech'><summary>Technical diagnostics</summary><div class='card'><div class='label'>DALY 0x97 response payload</div><div class='value' id='balanceRaw' style='font-family:Consolas,monospace;font-size:16px'>-</div><div class='muted' style='margin-top:8px'>Raw bytes are shown until this balancer firmware's balance-state encoding is confirmed.</div><div class='muted' id='rxDiagnostics' style='margin-top:8px;font-family:Consolas,monospace'>BLE response diagnostics: -</div><div class='muted' style='margin-top:8px'>0x97 raw age: <span id='balanceAge'>-</span></div></div></details>");
+  String technical = String("<details class='card tech'><summary>Technical diagnostics</summary><div class='card'><div class='label'>DALY 0x97 response payload</div><div class='value' id='balanceRaw' style='font-family:Consolas,monospace;font-size:16px'>-</div><div class='muted' id='rxDiagnostics' style='margin-top:8px;font-family:Consolas,monospace'>BLE response diagnostics: -</div><div class='muted' style='margin-top:8px'>0x97 raw age: <span id='balanceAge'>-</span></div></div></details>");
+  const String settings = "<details class='card tech' id='balancerSettings' style='display:none'><summary>Balancer settings</summary><form id='balancerSettingsForm' class='settings-form'><div class='form-grid'><label>Balance start voltage (mV)<input id='balancerStartMv' type='number' min='1000' max='5000' step='1' required></label><label>Balance delta (mV)<input id='balancerDeltaMv' type='number' min='1' max='1000' step='1' required></label></div><button class='btn' type='submit'>Save balancer settings</button><div id='balancerSettingsStatus' class='muted' style='margin-top:10px'></div></form></details>";
+  html.replace("__BALANCER_SETTINGS__", settings);
   sendHtmlWithInsertion(html, "__BALANCER_TECHNICAL__", technical);
 }
 
@@ -3031,6 +3263,18 @@ void handleDalyBleData()
   doc["cell_age_ms"] = snapshot.cellsValid ? (uint32_t)(millis() - snapshot.cellUpdateMs) : 0;
   doc["balance_raw_valid"] = snapshot.balanceRawValid;
   doc["balance_age_ms"] = snapshot.balanceRawValid ? (uint32_t)(millis() - snapshot.balanceUpdateMs) : 0;
+  // Publish the parsed 0x97 state to the page as well as the raw frame.
+  // Keep stale state out of the UI after disconnects or missed responses.
+  const uint32_t balanceStateAgeMs = (uint32_t)(millis() - snapshot.balanceStateUpdateMs);
+  const bool balanceStateRecent = snapshot.connected && snapshot.balanceStateValid && balanceStateAgeMs < 10000UL;
+  doc["balance_state_valid"] = balanceStateRecent;
+  doc["balance_state_age_ms"] = balanceStateRecent ? balanceStateAgeMs : 0;
+  doc["balancing_cells_mask"] = balanceStateRecent ? snapshot.balancingCellsMask : 0;
+  JsonArray balancingCells = doc.createNestedArray("balancing_cells");
+  if (balanceStateRecent)
+    for (uint8_t i = 0; i < 15; ++i)
+      if (snapshot.balancingCellsMask & (uint16_t)(1U << i)) balancingCells.add(i + 1);
+  doc["balancing_active"] = balanceStateRecent && snapshot.balancingCellsMask != 0;
   doc["settings_valid"] = snapshot.settingsValid;
   doc["balance_start_mv"] = snapshot.balanceStartMillivolts;
   doc["balance_delta_mv"] = snapshot.balanceDeltaMillivolts;
@@ -3073,7 +3317,47 @@ void handleDalyBleData()
 
 void handleDalyBalancerSettings()
 {
-  server.send(503, "application/json", "{\"ok\":false,\"error\":\"Balancer settings editing is temporarily disabled.\"}");
+  if (!cfg.enableDalyBalancerBt)
+  {
+    server.send(503, "application/json", "{\"ok\":false,\"error\":\"Balancer is disabled.\"}");
+    return;
+  }
+  if (server.method() != HTTP_POST || !server.hasArg("start_mv") || !server.hasArg("delta_mv"))
+  {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Start voltage and delta are required.\"}");
+    return;
+  }
+  const String startText = server.arg("start_mv");
+  const String deltaText = server.arg("delta_mv");
+  char *startEnd = nullptr;
+  char *deltaEnd = nullptr;
+  const long startMv = strtol(startText.c_str(), &startEnd, 10);
+  const long deltaMv = strtol(deltaText.c_str(), &deltaEnd, 10);
+  if (startEnd == startText.c_str() || !startEnd || *startEnd || deltaEnd == deltaText.c_str() || !deltaEnd || *deltaEnd ||
+      startMv < 1000 || startMv > 5000 || deltaMv < 1 || deltaMv > 1000)
+  {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Start voltage must be 1000–5000 mV and delta 1–1000 mV.\"}");
+    return;
+  }
+  const DalyBleSnapshot snapshot = getDalyBleSnapshot();
+  if (!snapshot.connected || !snapshot.settingsValid || millis() - snapshot.settingsUpdateMs > 15000UL)
+  {
+    server.send(409, "application/json", "{\"ok\":false,\"error\":\"Current balancer settings are unavailable.\"}");
+    return;
+  }
+  if (!queueDalyBalancerSettings((uint16_t)startMv, (uint16_t)deltaMv))
+  {
+    server.send(409, "application/json", "{\"ok\":false,\"error\":\"A settings write is already pending.\"}");
+    return;
+  }
+  balancerWriteAuditStartMv = (uint16_t)startMv;
+  balancerWriteAuditDeltaMv = (uint16_t)deltaMv;
+  balancerWriteAuditQueuedMs = millis();
+  balancerWriteAuditEvent = snapshot.settingsWriteEvent;
+  balancerWriteAuditPending = true;
+  balancerWriteAuditState = 1;
+  debugPrintf("[BAL] Settings write requested: start=%ld mV delta=%ld mV", startMv, deltaMv);
+  server.send(202, "application/json", "{\"ok\":true,\"message\":\"Settings queued; waiting for device read-back.\"}");
 }
 
 void handleReset()
@@ -3618,6 +3902,32 @@ void fillTelemetryJson(JsonObject root)
   bmsSection["settings_write_command"] = bmsBle.settingsWriteCommand;
   bmsSection["device_info_valid"] = bmsBle.deviceInfoValid;
   bmsSection["device_id"] = bmsBle.deviceInfoValid ? bmsBle.deviceId : "";
+  const bool dalyBmsConfigured = strcmp(cfg.bmsModel, "daly") == 0;
+  const uint32_t dalyStateAge = bmsBleTransport ? (uint32_t)(millis() - bmsBle.updateMs) : (uint32_t)(millis() - bms.lastUpdateMs);
+  const uint32_t dalyBalanceAge = bmsBleTransport ? (uint32_t)(millis() - bmsBle.dalyBalanceUpdateMs) : (uint32_t)(millis() - bms.dalyBalanceUpdateMs);
+  const bool dalyRecent = bmsBleTransport ? bmsBle.connected && dalyStateAge < 10000UL : bms.online && dalyStateAge < 10000UL;
+  const bool dalyBalanceRecent = bmsBleTransport ? bmsBle.connected && dalyBalanceAge < 10000UL : bms.online && dalyBalanceAge < 10000UL;
+  bmsSection["daly_state_valid"] = dalyBmsConfigured && dalyRecent && (bmsBleTransport ? bmsBle.dalyStateValid : bms.dalyStateValid);
+  bmsSection["daly_operating_state"] = dalyBmsConfigured ? (bmsBleTransport ? bmsBle.dalyOperatingState : bms.dalyOperatingState) : 0;
+  bmsSection["daly_charge_mos_on"] = dalyBmsConfigured && (bmsBleTransport ? bmsBle.dalyChargeMosOn : bms.dalyChargeMosOn);
+  bmsSection["daly_discharge_mos_on"] = dalyBmsConfigured && (bmsBleTransport ? bmsBle.dalyDischargeMosOn : bms.dalyDischargeMosOn);
+  bmsSection["daly_remaining_capacity_ah"] = dalyBmsConfigured ? (bmsBleTransport ? bmsBle.dalyRemainingCapacityMah : bms.dalyRemainingCapacityMah) / 1000.0f : 0.0f;
+  bmsSection["daly_balance_state_valid"] = dalyBmsConfigured && dalyBalanceRecent && (bmsBleTransport ? bmsBle.dalyBalanceStateValid : bms.dalyBalanceStateValid);
+  bmsSection["daly_balancing_cell"] = dalyBmsConfigured ? (bmsBleTransport ? bmsBle.dalyBalancingCell : bms.dalyBalancingCell) : 0;
+  const uint8_t dalyLastCell = bmsBleTransport ? bmsBle.dalyLastBalancingCell : bms.dalyLastBalancingCell;
+  const uint32_t dalyLastCellAt = bmsBleTransport ? bmsBle.dalyLastBalancingCellAtMs : bms.dalyLastBalancingCellAtMs;
+  const bool dalyRecentlyBalanced = dalyBmsConfigured && dalyBalanceRecent && dalyLastCell > 0 && millis() - dalyLastCellAt < 6000UL;
+  bmsSection["daly_recent_balance_valid"] = dalyRecentlyBalanced;
+  bmsSection["daly_recent_balance_cell"] = dalyRecentlyBalanced ? dalyLastCell : 0;
+  bmsSection["daly_recent_balance_age_ms"] = dalyRecentlyBalanced ? (uint32_t)(millis() - dalyLastCellAt) : 0;
+  bmsSection["daly_balance_current_valid"] = dalyBmsConfigured && dalyBalanceRecent && (bmsBleTransport ? bmsBle.dalyBalanceCurrentValid : bms.dalyBalanceCurrentValid);
+  bmsSection["daly_balance_current_ma"] = dalyBmsConfigured ? (bmsBleTransport ? bmsBle.dalyBalanceCurrentMa : bms.dalyBalanceCurrentMa) : 0;
+  bmsSection["daly_balance_age_ms"] = dalyBalanceRecent ? dalyBalanceAge : 0;
+  const bool dalySettingsRecent = dalyBmsConfigured && dalyRecent && (bmsBleTransport ? bmsBle.dalySettingsValid && millis() - bmsBle.dalySettingsUpdateMs < 15000UL : bms.dalySettingsValid && millis() - bms.dalySettingsUpdateMs < 15000UL);
+  bmsSection["daly_settings_valid"] = dalySettingsRecent;
+  bmsSection["daly_balance_start_mv"] = dalySettingsRecent ? (bmsBleTransport ? bmsBle.dalyBalanceStartMillivolts : bms.dalyBalanceStartMillivolts) : 0;
+  bmsSection["daly_balance_delta_mv"] = dalySettingsRecent ? (bmsBleTransport ? bmsBle.dalyBalanceDeltaMillivolts : bms.dalyBalanceDeltaMillivolts) : 0;
+  bmsSection["daly_settings_write_status"] = dalyBmsConfigured ? (bmsBleTransport ? bmsBle.dalySettingsWriteStatus : bms.dalySettingsWriteStatus) : 0;
   JsonArray supportedCommands = bmsSection.createNestedArray("supported_commands");
   if (bmsBle.deviceInfoValid)
     for (uint16_t command = 0; command < 256; ++command)
@@ -3689,6 +3999,15 @@ void fillTelemetryJson(JsonObject root)
   if (bal.balanceRawValid)
     snprintf(balRaw, sizeof(balRaw), "%02X %02X %02X %02X %02X %02X %02X %02X", bal.balanceRaw[0], bal.balanceRaw[1], bal.balanceRaw[2], bal.balanceRaw[3], bal.balanceRaw[4], bal.balanceRaw[5], bal.balanceRaw[6], bal.balanceRaw[7]);
   balancer["balance_raw_hex"] = balRaw;
+  const uint32_t balStateAgeMs = (uint32_t)(millis() - bal.balanceStateUpdateMs);
+  const bool balStateRecent = bal.connected && bal.balanceStateValid && balStateAgeMs < 10000UL;
+  balancer["balance_state_valid"] = balStateRecent;
+  balancer["balance_state_age_ms"] = balStateRecent ? balStateAgeMs : 0;
+  balancer["balancing_cells_mask"] = balStateRecent ? bal.balancingCellsMask : 0;
+  JsonArray balancingCells = balancer.createNestedArray("balancing_cells");
+  if (balStateRecent)
+    for (uint8_t i = 0; i < 15; ++i)
+      if (bal.balancingCellsMask & (uint16_t)(1U << i)) balancingCells.add(i + 1);
 
   JsonObject inverter = root.createNestedObject("inverter");
   inverter["model"] = cfg.inverterModel;
@@ -3906,6 +4225,7 @@ void setup()
   onAuthenticated("/bms/ble/select", HTTP_POST, handleBmsBleSelect);
   onAuthenticated("/bms/control", HTTP_POST, handleBmsControl);
   onAuthenticated("/bms/settings", HTTP_POST, handleJkBalancerSettings);
+  onAuthenticated("/bms/daly-settings", HTTP_POST, handleDalyBmsSettings);
   onAuthenticated("/daly/data", handleDalyBleData);
   onAuthenticated("/daly/settings", HTTP_POST, handleDalyBalancerSettings);
   onAuthenticated("/balancer", handleBalancer);
@@ -3946,6 +4266,7 @@ void loop()
   static unsigned long lastPoll = 0;
   static unsigned long lastLog = 0;
   static unsigned long lastWifiLog = 0;
+  static unsigned long lastCanTelemetry = 0;
   static uint8_t scanId = cfg.preferredBmsId;
 
   if (rebootPending && millis() >= rebootAtMs)
@@ -4024,8 +4345,11 @@ void loop()
     }
   }
 
-  if (cfg.enableBms && cfg.enableDeyeCan && bms.online)
+  if (cfg.enableBms && cfg.enableDeyeCan && bms.online && millis() - lastCanTelemetry >= 1000)
+  {
     sendDeyeCanTelemetry();
+    lastCanTelemetry = millis();
+  }
 
   maintainLogStreamClients();
   server.handleClient();
