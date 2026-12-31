@@ -400,6 +400,20 @@ void processJkFrame(const uint8_t *frame)
   bmsBleSnapshot.temperaturesC[1] = rawTemp2 == -2000 || rawTemp2 < -400 || rawTemp2 > 1000 ? INT16_MIN : rawTemp2 / 10;
   bmsBleSnapshot.soc = frame[173];
   bmsBleSnapshot.soh = frame[190];
+  // JK02 real-time frame: alarm/protection flags are a little-endian
+  // 32-bit bitfield at bytes 166..169.
+  bmsBleSnapshot.jkAlarmBitmap = readLe32(frame + 166);
+  bmsBleSnapshot.jkAlarmValid = true;
+  // Per-cell balance-wire resistance warning mask, also little-endian.
+  bmsBleSnapshot.jkWireResistanceBitmap = readLe32(frame + 146);
+  bmsBleSnapshot.jkWireResistanceValid = true;
+  // JK02_32S real-time fields: balance current (mA), action (0 off,
+  // 1 charging balance, 2 discharging balance), plus byte 201. Published
+  // protocol references disagree about byte 201, so retain it as raw data.
+  bmsBleSnapshot.jkBalanceCurrentMa = (int16_t)readLe16(frame + 170);
+  bmsBleSnapshot.jkBalanceAction = frame[172];
+  bmsBleSnapshot.jkStatusByte201 = frame[201];
+  bmsBleSnapshot.jkBalanceStateValid = bmsBleSnapshot.jkBalanceAction <= 2;
   bmsBleSnapshot.updateMs = millis();
   bmsBleSnapshot.cellsValid = cellCount > 0;
   ++bmsBleSnapshot.responseCount;

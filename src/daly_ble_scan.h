@@ -65,6 +65,14 @@ struct BmsBleSnapshot
   uint32_t notificationBytes;
   uint32_t frameCount;
   uint32_t checksumFailCount;
+  uint32_t jkAlarmBitmap;
+  bool jkAlarmValid;
+  uint32_t jkWireResistanceBitmap;
+  bool jkWireResistanceValid;
+  int16_t jkBalanceCurrentMa;
+  uint8_t jkBalanceAction;
+  uint8_t jkStatusByte201;
+  bool jkBalanceStateValid;
   uint32_t requestCount;
   uint8_t lastRequestCommand;
   uint8_t settingsWriteStatus;

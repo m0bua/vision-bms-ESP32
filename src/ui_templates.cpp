@@ -95,7 +95,7 @@ extern const char UI_SHARED_JS[] PROGMEM = R"rawliteral(
     const deviation = Math.round((voltage - average) * 1000);
     const distance = Math.abs(deviation);
     const relative = distance / Math.max(1, maxDiff);
-    const tone = deviation === 0 ? '' : relative > 0.5 && distance > 15 ? 'bad' : relative > 0.2 && distance > 7 ? 'warn' : 'good';
+    const tone = distance > 30 ? 'bad' : distance > 10 ? 'warn' : distance > 5 ? 'good' : '';
     return { deviation, tone };
   }
   function setCellGridColumns(grid, count) {
@@ -125,20 +125,31 @@ extern const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
     .wrap{max-width:1100px;margin:0 auto;padding-bottom:72px}
     .hero{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:18px;padding-bottom:14px;border-bottom:1px solid rgba(255,255,255,.08)}
     .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+    .top-overview{display:grid;grid-template-columns:minmax(155px,.72fr) minmax(0,2.28fr);gap:14px;align-items:stretch;margin-bottom:14px}
+    .top-overview.soc-hidden{grid-template-columns:1fr}
+    .top-overview>.card{margin-bottom:0}
+    .soc-panel{display:flex;align-items:center;justify-content:center}
+    .soc-gauge{width:132px;height:132px;border-radius:50%;flex:none;display:grid;place-items:center;background:conic-gradient(var(--accent) 0deg,var(--accent) var(--soc-angle,0deg),var(--panel2) var(--soc-angle,0deg),var(--panel2) 360deg)}
+    .soc-gauge-inner{width:110px;height:110px;border-radius:50%;background:var(--panel);border:1px solid var(--line);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px}
+    .soc-reading{font-size:30px;line-height:1;font-weight:800}
+    .soc-caption{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em}
     .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+    .primary-stats{grid-template-columns:repeat(3,minmax(0,1fr))}
+    .summary-stats{grid-template-columns:repeat(4,minmax(0,1fr))}
+    .balance-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:10px}
     .stat{padding:12px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
     .label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
     .value{font-size:20px;font-weight:700;margin-top:5px;overflow-wrap:anywhere}
     .grid-cells{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-top:12px}
     .cell{padding:10px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
-    .cell.good{border-color:var(--ok)} .cell.warn{border-color:var(--warn)} .cell.bad{border-color:var(--bad)}
     .cell-name{color:var(--muted);font-size:12px}.cell-voltage{font-weight:700;margin-top:5px}
-    .cell-delta{color:var(--muted);font-size:11px;margin-top:4px}
+    .cell-delta{color:var(--muted);font-size:11px;margin-top:4px}.cell-delta.good{color:var(--ok)}.cell-delta.warn{color:var(--warn)}.cell-delta.bad{color:var(--bad)}
     .balance-settings-form label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:13px}
     .balance-settings-form input{min-width:145px}
     [hidden]{display:none!important}
     .tech summary{cursor:pointer;font-weight:700}.tech[open] summary{margin-bottom:12px}
-    @media(max-width:700px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-cells{grid-template-columns:repeat(3,minmax(0,1fr))}}
+    @media(max-width:850px){.top-overview{grid-template-columns:150px minmax(0,1fr)}.primary-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.balance-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+    @media(max-width:700px){body{padding:12px}.card{padding:12px}.top-overview,.top-overview.soc-hidden{grid-template-columns:1fr;gap:10px}.soc-panel{min-height:148px}.stats,.summary-stats,.balance-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.primary-stats{grid-template-columns:repeat(auto-fit,minmax(135px,1fr))}.stat{padding:10px}.label{font-size:11px;letter-spacing:.04em}.value{font-size:17px}.grid-cells{grid-template-columns:repeat(3,minmax(0,1fr))}.soc-gauge{width:min(68vw,280px);height:auto;aspect-ratio:1}.soc-gauge-inner{width:calc(100% - 22px);height:auto;aspect-ratio:1}.soc-reading{font-size:clamp(34px,9vw,48px)}}
     @media(max-width:500px){.hero{flex-direction:column;align-items:flex-start}.grid-cells{grid-template-columns:repeat(2,minmax(0,1fr))}}
   </style>
 </head>
@@ -148,26 +159,34 @@ extern const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
       <div><h1 style="margin:0">Dashboard</h1></div>
       __TOP_ACTION__
     </div>
+    <div class="top-overview soc-hidden" id="topOverview">
+    <div class="card soc-panel" id="socPanel" hidden>
+      <div class="soc-gauge" id="socGauge" role="img" aria-label="State of charge">
+        <div class="soc-gauge-inner"><div class="soc-reading" id="soc">-</div><div class="soc-caption">SOC</div></div>
+      </div>
+    </div>
     <div class="card">
-      <div class="stats">
-        <div class="stat"><div class="label">Data source</div><div class="value" id="source">Loading</div></div>
-        <div class="stat" id="batteryStatusTile" hidden><div class="label">Battery status</div><div class="value" id="batteryStatus">-</div></div>
-        <div class="stat" id="sohTile" hidden><div class="label">State of health</div><div class="value" id="soh">-</div></div>
-        <div class="stat" id="socTile" hidden><div class="label">State of charge</div><div class="value" id="soc">-</div></div>
+      <div class="stats primary-stats">
+        <div class="stat" id="sourceTile" style="grid-column:1/-1"><div class="label">Source</div><div class="value" id="source">-</div></div>
+        <div class="stat" id="batteryStatusTile" hidden><div class="label">Status</div><div class="value" id="batteryStatus">-</div></div>
+        <div class="stat" id="sohTile" hidden><div class="label">Health</div><div class="value" id="soh">-</div></div>
         <div class="stat" id="packVoltageTile" hidden><div class="label">Pack voltage</div><div class="value" id="packVoltage">-</div></div>
         <div class="stat" id="currentTile" hidden><div class="label">Current</div><div class="value" id="current">-</div></div>
         <div class="stat" id="powerTile" hidden><div class="label">Power</div><div class="value" id="power">-</div></div>
-        <div class="stat" id="cellDeltaTile" hidden><div class="label">Cell delta</div><div class="value" id="cellDelta">-</div></div>
       </div>
-      <div id="message" class="muted" style="margin-top:12px">Loading battery telemetry…</div>
+    </div>
+    </div>
+    <div class="card" id="cellSummaryCard" hidden>
+      <div class="stats summary-stats">
+        <div class="stat"><div class="label">Minimum cell</div><div class="value" id="minCell">-</div></div>
+        <div class="stat"><div class="label">Average cell</div><div class="value" id="avgCell">-</div></div>
+        <div class="stat"><div class="label">Maximum cell</div><div class="value" id="maxCell">-</div></div>
+        <div class="stat"><div class="label">Cell count</div><div class="value" id="cellCount">-</div></div>
+      </div>
+      <div class="balance-grid" id="balanceGrid"></div>
     </div>
     <div class="card" id="cellCard" hidden>
-      <div class="stats">
-        <div class="stat" id="minCellTile"><div class="label">Minimum cell</div><div class="value" id="minCell">-</div></div>
-        <div class="stat" id="avgCellTile"><div class="label">Average cell</div><div class="value" id="avgCell">-</div></div>
-        <div class="stat" id="maxCellTile"><div class="label">Maximum cell</div><div class="value" id="maxCell">-</div></div>
-        <div class="stat" id="cellCountTile"><div class="label">Cell count</div><div class="value" id="cellCount">-</div></div>
-      </div>
+      <div class="label" id="cellSource">Cells</div>
       <div class="grid-cells" id="cellGrid"></div>
     </div>
   </div>
@@ -176,116 +195,184 @@ extern const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
     const byId = (id) => document.getElementById(id);
     const setText = (id, value) => { byId(id).textContent = value; };
     const setTileVisible = (id, visible) => { byId(id).hidden = !visible; };
-    const setMessage = (value) => {
-      const message = byId('message');
-      message.textContent = value;
-      message.hidden = !value;
-    };
-    function renderCells(values, packVoltage) {
+    function renderCells(entries) {
       const grid = byId('cellGrid');
       grid.replaceChildren();
-      if (!values.length) return;
-      const totalVoltage = Number.isFinite(packVoltage) && packVoltage > 0
-        ? packVoltage
-        : values.reduce((sum, value) => sum + value, 0);
-      const average = totalVoltage / values.length;
-      const deviations = values.map((voltage) => Math.round((voltage - average) * 1000));
-      const maxDiff = Math.max(1, ...deviations.map(Math.abs));
-      const maxColumns = Math.min(window.innerWidth < 500 ? 2 : window.innerWidth < 700 ? 3 : 6, values.length);
-      const targetColumns = Math.sqrt(values.length);
+      if (!entries.length) return;
+      const average = entries.reduce((sum, entry) => sum + entry.voltage, 0) / entries.length;
+      const maxColumns = Math.min(window.innerWidth < 500 ? 2 : window.innerWidth < 700 ? 3 : 6, entries.length);
+      const targetColumns = Math.sqrt(entries.length);
       let columns = 1, bestScore = Infinity;
       for (let candidate = 2; candidate <= maxColumns; candidate++) {
-        const remainder = values.length % candidate;
+        const remainder = entries.length % candidate;
         const singletonPenalty = remainder === 1 ? 100 : 0;
         const score = singletonPenalty + Math.abs(candidate - targetColumns) - candidate * 0.001;
         if (score < bestScore) { bestScore = score; columns = candidate; }
       }
       grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
-      values.forEach((voltage, index) => {
+      entries.forEach((entry) => {
+        const voltage = entry.voltage;
         const cell = document.createElement('div');
-        const deviation = deviations[index];
+        const deviation = Math.round((voltage - average) * 1000);
         const distance = Math.abs(deviation);
-        if (deviation !== 0) {
-          const relative = distance / maxDiff;
-          cell.className = 'cell' + (relative > 0.5 && distance > 15 ? ' bad' : relative > 0.2 && distance > 7 ? ' warn' : ' good');
-        } else {
-          cell.className = 'cell';
-        }
+        const tone = distance > 30 ? 'bad' : distance > 10 ? 'warn' : distance > 5 ? 'good' : '';
+        cell.className = 'cell';
         const name = document.createElement('div');
         name.className = 'cell-name';
-        name.textContent = 'Cell ' + (index + 1);
+        name.textContent = 'Cell ' + entry.index;
         const value = document.createElement('div');
         value.className = 'cell-voltage';
         value.textContent = voltage.toFixed(3) + ' V';
         const delta = document.createElement('div');
-        delta.className = 'cell-delta';
+        delta.className = 'cell-delta' + (tone ? ' ' + tone : '');
         delta.textContent = (deviation > 0 ? '+' : '') + deviation + ' mV';
         cell.append(name, value, delta);
         grid.append(cell);
       });
     }
+    function getCellEntries(array) {
+      if (!Array.isArray(array)) return [];
+      return array.map((value, index) => ({index: index + 1, voltage: Number(value)}))
+        .filter((entry) => Number.isFinite(entry.voltage) && entry.voltage > 0);
+    }
+    function renderBalanceCompact(data, bms, deltaMv) {
+      const grid = byId('balanceGrid');
+      grid.replaceChildren();
+      const add = (label, value) => {
+        if (value == null || value === '') return;
+        const tile = document.createElement('div'); tile.className = 'stat';
+        const title = document.createElement('div'); title.className = 'label'; title.textContent = label;
+        const content = document.createElement('div'); content.className = 'value'; content.textContent = value;
+        tile.append(title, content); grid.append(tile);
+      };
+      let bmsState = false;
+      let setting = false;
+      if (bms.model === 'jkong' && bms.transport === 'bluetooth') {
+        if (bms.jk_balance_state_valid) {
+          bmsState = true;
+          add('Balance status', Number(bms.jk_balance_action) ? 'Balancing' : 'Off');
+          add('Current', Number(bms.jk_balance_current_a || 0).toFixed(3) + ' A');
+        }
+        if (bms.jk_balancer_enabled_setting_valid) {
+          setting = true;
+          add('Balancing setting', bms.jk_balancer_enabled_setting ? 'Enabled' : 'Disabled');
+        }
+      } else if (bms.model === 'daly') {
+        if (bms.daly_balance_state_valid) {
+          bmsState = true;
+          const cell = Number(bms.daly_balancing_cell || 0);
+          add('Balance status', cell ? 'Balancing · cell ' + cell : bms.daly_recent_balance_valid ? 'Recently active · cell ' + bms.daly_recent_balance_cell : 'Off');
+        }
+        if (bms.daly_balance_current_valid) add('Current', (Number(bms.daly_balance_current_ma || 0) / 1000).toFixed(3) + ' A');
+        if (bms.daly_settings_valid) {
+          setting = true;
+          add('Balancing setting', (Number(bms.daly_balance_start_mv || 0) / 1000).toFixed(3) + ' V / ' + Number(bms.daly_balance_delta_mv || 0) + ' mV');
+        }
+      }
+      const balancer = data.balancer || {};
+      if (balancer.enabled) {
+        if (balancer.balance_state_valid) {
+          const activeCells = Array.isArray(balancer.balancing_cells) ? balancer.balancing_cells : [];
+          add(bmsState ? 'DALY status' : 'Balance status', activeCells.length ? 'Balancing · cells ' + activeCells.join(', ') : 'Off');
+        } else if (balancer.connected && !bmsState) add('Balance status', 'Connected');
+        if (balancer.settings_valid && !setting) {
+          add('Balancing setting', (Number(balancer.balance_start_mv || 0) / 1000).toFixed(3) + ' V / ' + Number(balancer.balance_delta_mv || 0) + ' mV');
+        }
+      }
+      if (Number.isFinite(deltaMv)) add('Cell delta', deltaMv + ' mV');
+      return grid.children.length > 0;
+    }
     async function refresh() {
       try {
-        const [bmsResponse, balancerResponse] = await Promise.all([
-          fetch('/dashboard/data', {cache: 'no-store'})
-        ]);
-        const data = await bmsResponse.json();
+        const response = await fetch('/json', {cache: 'no-store'});
+        if (!response.ok) throw new Error('Telemetry HTTP ' + response.status);
+        const data = await response.json();
         const bms = data.bms || {};
         const balancer = data.balancer || {};
-        const bmsOnline = !!(bms.status && bms.status.online);
-        let values = [];
-        if (bmsOnline) {
-          const pack = bms.pack || {}, cells = bms.cells || {};
-          values = (cells.voltages_v || []).map(Number).filter((v) => Number.isFinite(v) && v > 0);
-          const voltage = Number(pack.voltage_v || 0);
-          const current = Number(pack.current_a || 0);
-          setText('source', 'BMS');
-          setTileVisible('batteryStatusTile', true); setTileVisible('packVoltageTile', true);
-          setTileVisible('currentTile', true); setTileVisible('powerTile', true);
-          setTileVisible('socTile', true); setTileVisible('sohTile', true);
-          setText('batteryStatus', Math.abs(current) < 0.1 ? 'Idle' : current > 0 ? 'Charging' : 'Discharging');
-          setText('packVoltage', voltage.toFixed(2) + ' V');
-          setText('current', current.toFixed(2) + ' A');
-          setText('power', (voltage * current).toFixed(0) + ' W');
-          setText('soc', (pack.soc_pct ?? '-') + '%');
-          setText('soh', (pack.soh_pct ?? '-') + '%');
-          setMessage('');
-        } else if (balancer.enabled && balancer.cells_valid && Array.isArray(balancer.cells_mv)) {
-          values = balancer.cells_mv.map((mv) => Number(mv) / 1000).filter((v) => Number.isFinite(v) && v > 0);
-          setText('source', 'DALY Balancer');
-          setTileVisible('batteryStatusTile', false); setTileVisible('packVoltageTile', false);
-          setTileVisible('currentTile', false); setTileVisible('powerTile', false);
-          setTileVisible('socTile', false); setTileVisible('sohTile', false);
-          setMessage('');
-        } else {
-          setText('source', 'No data');
-          setTileVisible('batteryStatusTile', false); setTileVisible('packVoltageTile', false);
-          setTileVisible('currentTile', false); setTileVisible('powerTile', false);
-          setTileVisible('socTile', false); setTileVisible('sohTile', false);
-          setMessage('');
+        const pack = bms.pack || {};
+        const bmsOnline = !!((bms.status && bms.status.online) || bms.online);
+        const currentValue = Number(pack.current_a);
+        const hasCurrent = bmsOnline && Number.isFinite(currentValue);
+        const status = bms.status || {};
+        const category = String(status.category || '').toLowerCase();
+        const statusText = String(status.text || status.operating_text || '').trim();
+        let batteryStatus = '';
+        if (bmsOnline && category === 'protected') batteryStatus = statusText || 'Protected';
+        else if (bmsOnline && category === 'warning') batteryStatus = statusText || 'Warning';
+        else if (bmsOnline && (category === 'charging' || category === 'discharging')) batteryStatus = statusText || (category === 'charging' ? 'Charging' : 'Discharging');
+        else if (bmsOnline && category && category !== 'status' && category !== 'offline') batteryStatus = statusText || category;
+        else if (bmsOnline && statusText && statusText.toLowerCase() !== 'offline') batteryStatus = statusText;
+        else if (hasCurrent) batteryStatus = Math.abs(currentValue) < 0.1 ? 'Idle' : currentValue > 0 ? 'Charging' : 'Discharging';
+        if (batteryStatus) {
+          setText('batteryStatus', batteryStatus); setTileVisible('batteryStatusTile', true);
+        } else setTileVisible('batteryStatusTile', false);
+
+        const inverter = data.inverter || {};
+        const inverterPack = inverter.pack || inverter.battery || {};
+        const bmsVoltage = Number(pack.voltage_v);
+        const inverterVoltage = Number(inverter.pack_voltage_v ?? inverter.battery_voltage_v ?? inverter.voltage_v ?? inverterPack.voltage_v);
+        const hasBmsVoltage = bmsOnline && Number.isFinite(bmsVoltage) && bmsVoltage > 0;
+        const hasInverterVoltage = Number.isFinite(inverterVoltage) && inverterVoltage > 0;
+        const packVoltage = hasBmsVoltage ? bmsVoltage : hasInverterVoltage ? inverterVoltage : NaN;
+        const bmsCells = bmsOnline ? getCellEntries((bms.cells || {}).voltages_v) : [];
+        const balancerCells = balancer.enabled && balancer.cells_valid ? getCellEntries(balancer.voltages_v) : [];
+        const cellEntries = bmsCells.length ? bmsCells : balancerCells;
+        const cellSource = bmsCells.length ? 'BMS' : balancerCells.length ? 'DALY balancer' : '';
+        setText('source', bmsOnline ? 'BMS' : hasInverterVoltage ? 'Inverter' : cellSource || 'No data');
+        setTileVisible('packVoltageTile', Number.isFinite(packVoltage));
+        if (Number.isFinite(packVoltage)) setText('packVoltage', packVoltage.toFixed(2) + ' V');
+        const soc = Number(pack.soc_pct), soh = Number(pack.soh_pct);
+        byId('socPanel').hidden = !(bmsOnline && Number.isFinite(soc));
+        setTileVisible('sohTile', bmsOnline && Number.isFinite(soh));
+        if (bmsOnline && Number.isFinite(soc)) {
+          const clampedSoc = Math.max(0, Math.min(100, soc));
+          setText('soc', soc + '%');
+          byId('socGauge').style.setProperty('--soc-angle', (clampedSoc * 3.6) + 'deg');
         }
-        byId('cellCard').hidden = !values.length;
-        setTileVisible('cellDeltaTile', values.length > 0);
-        const packVoltage = bmsOnline ? Number((bms.pack || {}).voltage_v || 0) : 0;
-        renderCells(values, packVoltage);
-        setText('cellCount', values.length || '-');
-        if (values.length) {
+        const hasSoc = bmsOnline && Number.isFinite(soc);
+        byId('topOverview').classList.toggle('soc-hidden', !hasSoc);
+        if (bmsOnline && Number.isFinite(soh)) setText('soh', soh + '%');
+        setTileVisible('currentTile', hasCurrent);
+        setTileVisible('powerTile', hasCurrent && Number.isFinite(packVoltage));
+        if (hasCurrent) setText('current', currentValue.toFixed(2) + ' A');
+        if (hasCurrent && Number.isFinite(packVoltage)) setText('power', (packVoltage * currentValue).toFixed(0) + ' W');
+        const visiblePrimaryTiles = Array.from(document.querySelectorAll('.primary-stats > .stat')).filter((tile) => !tile.hidden).length;
+        byId('sourceTile').style.gridColumn = visiblePrimaryTiles === 1 ? '1 / -1' : '';
+        byId('cellCard').hidden = !cellEntries.length;
+        byId('cellSource').textContent = cellSource ? cellSource + ' cell voltages' : 'Cells';
+        renderCells(cellEntries);
+        let cellDeltaMv = NaN;
+        if (cellEntries.length) {
+          const values = cellEntries.map((entry) => entry.voltage);
           const min = Math.min(...values), max = Math.max(...values);
+          const average = values.reduce((sum, value) => sum + value, 0) / values.length;
+          cellDeltaMv = Math.round((max - min) * 1000);
+          setText('cellCount', values.length);
           setText('minCell', min.toFixed(3) + ' V');
-          setText('avgCell', (values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(3) + ' V');
+          setText('avgCell', average.toFixed(3) + ' V');
           setText('maxCell', max.toFixed(3) + ' V');
-          setText('cellDelta', Math.round((max - min) * 1000) + ' mV');
         } else {
-          setText('minCell', '-'); setText('avgCell', '-'); setText('maxCell', '-'); setText('cellDelta', '-');
+          setText('cellCount', '-'); setText('minCell', '-'); setText('avgCell', '-'); setText('maxCell', '-');
         }
+        document.querySelector('.summary-stats').hidden = !cellEntries.length;
+        if (!Number.isFinite(cellDeltaMv)) {
+          const reportedDelta = Number((bms.cells || {}).delta_v ?? balancer.delta_v);
+          if (Number.isFinite(reportedDelta) && reportedDelta >= 0) cellDeltaMv = Math.round(reportedDelta * 1000);
+        }
+        const hasBalanceTelemetry = renderBalanceCompact(data, bms, cellDeltaMv);
+        byId('cellSummaryCard').hidden = !cellEntries.length && !hasBalanceTelemetry;
       } catch (error) {
         setText('source', 'Unavailable');
+        byId('topOverview').classList.add('soc-hidden');
+        byId('sourceTile').style.gridColumn = '1 / -1';
         setTileVisible('batteryStatusTile', false); setTileVisible('packVoltageTile', false);
         setTileVisible('currentTile', false); setTileVisible('powerTile', false);
-        setTileVisible('socTile', false); setTileVisible('sohTile', false); setTileVisible('cellDeltaTile', false);
+        byId('socPanel').hidden = true; setTileVisible('sohTile', false);
+        byId('cellSummaryCard').hidden = true;
+        document.querySelector('.summary-stats').hidden = true;
         byId('cellCard').hidden = true;
         byId('cellGrid').replaceChildren();
-        setMessage('Could not read battery telemetry.');
+        byId('balanceGrid').replaceChildren();
       }
     }
     refresh();
@@ -316,6 +403,7 @@ extern const char INDEX_HTML[] PROGMEM = R"rawliteral(
     .pill.offline{color:var(--bad)}
     .grid{display:grid;grid-template-columns:repeat(12,1fr);gap:14px}
     .card{grid-column:span 12;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+    .tech.card{margin-top:14px}
     .half{grid-column:span 6}
     .stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
     .stat{padding:14px;border-radius:14px;background:var(--panel2);border:1px solid var(--line)}
@@ -325,13 +413,11 @@ extern const char INDEX_HTML[] PROGMEM = R"rawliteral(
     .row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
     .grid-cells{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-top:12px}
     .cell{padding:10px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
-    .cell.good{border-color:var(--ok)}
-    .cell.warn{border-color:var(--warn)}
-    .cell.bad{border-color:var(--bad)}
     .cell .a{color:var(--muted);font-size:12px}
     .cell .v{font-weight:700;margin-top:6px}
-    .cell .cell-delta{color:var(--muted);font-size:11px;margin-top:4px}
+    .cell .cell-delta{color:var(--muted);font-size:11px;margin-top:4px}.cell-delta.good{color:var(--ok)}.cell-delta.warn{color:var(--warn)}.cell-delta.bad{color:var(--bad)}
     .tech summary{cursor:pointer;font-weight:700}.tech[open] summary{margin-bottom:12px}
+    #jkAlarmList .bad{display:block;color:var(--bad);padding:4px 0}
     .control-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
     .settings-form{margin-top:16px;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--panel2)}
     .settings-form h3{margin:0 0 12px}
@@ -415,19 +501,10 @@ extern const char INDEX_HTML[] PROGMEM = R"rawliteral(
               <div class="overview-value">Cells <strong id="cellCount">-</strong></div>
             </div>
           </div>
-          <div class="overview-tile">
+          <div class="overview-tile" id="temperatureTile" hidden>
             <div class="label">Temperature</div>
-            <div class="temp-list">
-              <span>PCB <strong id="pcbTemp">-</strong></span>
-              <span>Min <strong id="tempMin">-</strong></span>
-              <span>Max <strong id="tempMax">-</strong></span>
-              <span>Avg <strong id="tempAvg">-</strong></span>
-            </div>
-            <div class="temp-list">
-              <span>1 <strong id="temp1">-</strong></span><span>2 <strong id="temp2">-</strong></span>
-              <span>3 <strong id="temp3">-</strong></span><span>4 <strong id="temp4">-</strong></span>
-            </div>
-            <div class="temp-raw">Raw: <strong id="tempRaw">-</strong></div>
+            <div class="temp-list" id="tempSummary"></div>
+            <div class="temp-list" id="tempSensors"></div>
           </div>
           <div class="overview-tile">
             <div class="label">Cell voltage</div>
@@ -447,6 +524,18 @@ extern const char INDEX_HTML[] PROGMEM = R"rawliteral(
       </div>
 
     </div>
+    <details class="card tech" id="jkAlarmSpoiler" hidden>
+      <summary>JK errors and balancing</summary>
+      <div class="stats" style="margin-top:12px">
+        <div class="stat"><div class="label">Balancer</div><div class="value" id="jkBalancingState">-</div></div>
+        <div class="stat"><div class="label">Balance current</div><div class="value" id="jkBalanceCurrent">-</div></div>
+        <div class="stat"><div class="label">Status byte 201 (raw)</div><div class="value" id="jkStatusByte201">-</div></div>
+        <div class="stat"><div class="label">Balancer setting</div><div class="value" id="jkBalancerSetting">-</div></div>
+        <div class="stat"><div class="label">Start / delta</div><div class="value" id="jkBalanceLimits">-</div></div>
+        <div class="stat"><div class="label">JK status age</div><div class="value" id="jkStatusAge">-</div></div>
+      </div>
+      <div id="jkAlarmList" class="muted" style="margin-top:12px"></div>
+    </details>
     __BMS_TECHNICAL__
   </div>
   __BUILD_BADGE__
@@ -468,11 +557,10 @@ __UI_SHARED_JS__
         const el = document.createElement('div');
         el.className = 'cell';
         const { deviation, tone } = cellDeviation(slot.v, average, maxDiff);
-        if (tone) el.classList.add(tone);
         const delta = (deviation > 0 ? '+' : '') + deviation + ' mV';
         el.innerHTML = '<div class="a">Cell ' + slot.index + '</div>' +
                        '<div class="v">' + v + ' V</div>' +
-                       '<div class="cell-delta">' + delta + '</div>';
+                       '<div class="cell-delta' + (tone ? ' ' + tone : '') + '">' + delta + '</div>';
         grid.appendChild(el);
       });
     }
@@ -480,9 +568,11 @@ __UI_SHARED_JS__
     async function refresh() {
       if (refreshInFlight) return;
       refreshInFlight = true;
+      const controller = new AbortController();
+      const requestTimeout = setTimeout(() => controller.abort(), 8000);
       try {
-        const res = await fetch('/json', { cache: 'no-store' });
-        if (!res.ok) throw new Error('Telemetry request failed');
+        const res = await fetch('/json', { cache: 'no-store', signal: controller.signal });
+        if (!res.ok) throw new Error('Telemetry HTTP ' + res.status);
         const data = await res.json();
         const system = data.system || {};
         const status = data.status || {};
@@ -492,6 +582,7 @@ __UI_SHARED_JS__
         const cells = data.cells || {};
         setText('pollState', 'live');
         byId('pollState').className = 'pill live';
+        byId('pollState').title = '';
         setText('wifiState', system.wifi.connected ? 'connected' : 'disconnected');
         byId('wifiState').className = 'value ' + (system.wifi.connected ? 'ok' : 'bad');
         setText('wifiIp', 'IP: ' + system.wifi.ip);
@@ -506,24 +597,116 @@ __UI_SHARED_JS__
         setText('packV', fmt(pack.voltage_v || 0, 2) + ' V');
         setText('currentA', fmt(pack.current_a || 0, 2) + ' A');
         setText('soh', (pack.soh_pct ?? '-') + '%');
-        const tempUnit = '\u00B0C';
-        setText('pcbTemp', (temperatures.pcb_c ?? '-') + ' ' + tempUnit);
-        setText('tempMin', (temperatures.cell_min_c ?? '-') + ' ' + tempUnit);
-        setText('tempMax', (temperatures.cell_max_c ?? '-') + ' ' + tempUnit);
-        setText('tempAvg', (temperatures.temp_avg_c ?? '-') + ' ' + tempUnit);
-        const cellTemps = temperatures.cell_sensors_c || [];
-        const rawTemps = temperatures.raw_c || [];
-        setText('temp1', (cellTemps[0] ?? '-') + ' ' + tempUnit);
-        setText('temp2', (cellTemps[1] ?? '-') + ' ' + tempUnit);
-        setText('temp3', (cellTemps[2] ?? '-') + ' ' + tempUnit);
-        setText('temp4', (cellTemps[3] ?? '-') + ' ' + tempUnit);
-        setText('tempRaw', rawTemps.filter((v) => v != null).map((v) => v + ' ' + tempUnit).join(', '));
+        const addTemperature = (container, label, value) => {
+          if (value == null || !Number.isFinite(Number(value))) return false;
+          const item = document.createElement('span');
+          item.append(document.createTextNode(label + ' '));
+          const reading = document.createElement('strong');
+          reading.textContent = Number(value) + ' °C';
+          item.append(reading);
+          container.append(item);
+          return true;
+        };
+        const tempSummary = byId('tempSummary');
+        tempSummary.replaceChildren();
+        let hasTemperature = addTemperature(tempSummary, 'PCB', temperatures.pcb_c);
+        const tempSensors = byId('tempSensors');
+        tempSensors.replaceChildren();
+        const cellTemps = Array.isArray(temperatures.cell_sensors_c) ? temperatures.cell_sensors_c : [];
+        let validSensorCount = 0;
+        cellTemps.forEach((value, index) => {
+          if (addTemperature(tempSensors, 'T' + (index + 1), value)) validSensorCount++;
+        });
+        if (validSensorCount > 1) {
+          hasTemperature = addTemperature(tempSummary, 'Min', temperatures.cell_min_c) || hasTemperature;
+          hasTemperature = addTemperature(tempSummary, 'Avg', temperatures.temp_avg_c) || hasTemperature;
+          hasTemperature = addTemperature(tempSummary, 'Max', temperatures.cell_max_c) || hasTemperature;
+        }
+        byId('temperatureTile').hidden = !hasTemperature && !tempSensors.children.length;
         setText('remainingAh', limits.remaining_ah ?? '-');
         setText('cellMin', fmt(cells.min_v || 0, 3) + ' V');
         setText('cellAvg', fmt(cells.avg_v || 0, 3) + ' V');
         setText('cellMax', fmt(cells.max_v || 0, 3) + ' V');
         setText('cellDelta', fmt(cells.delta_v || 0, 3) + ' V');
         const bmsSettings = data.bms || {};
+        const jkAlarmSpoiler = byId('jkAlarmSpoiler');
+        const jkAlarmList = byId('jkAlarmList');
+        if (jkAlarmSpoiler && jkAlarmList) {
+          const jkAlarms = Array.isArray(bmsSettings.jk_alarms) ? bmsSettings.jk_alarms : [];
+          const showJkAlarmSpoiler = bmsSettings.model === 'jkong' && bmsSettings.transport === 'bluetooth' && bmsSettings.enabled;
+          jkAlarmSpoiler.hidden = !showJkAlarmSpoiler;
+          jkAlarmList.replaceChildren();
+          jkAlarmList.className = 'muted';
+          const balanceAction = Number(bmsSettings.jk_balance_action || 0);
+          const balanceLabels = ['Off', 'Charging balance', 'Discharging balance'];
+          setText('jkBalancingState', bmsSettings.jk_balance_state_valid ? (balanceLabels[balanceAction] || ('Unknown (' + balanceAction + ')')) : 'Unavailable');
+          setText('jkBalanceCurrent', bmsSettings.jk_balance_state_valid ? Number(bmsSettings.jk_balance_current_a || 0).toFixed(3) + ' A' : '-');
+          setText('jkStatusByte201', bmsSettings.jk_balance_state_valid ? ('0x' + Number(bmsSettings.jk_status_byte_201 || 0).toString(16).toUpperCase().padStart(2, '0')) : '-');
+          setText('jkBalancerSetting', bmsSettings.jk_balancer_enabled_setting_valid ? (bmsSettings.jk_balancer_enabled_setting ? 'Enabled' : 'Disabled') : '-');
+          setText('jkBalanceLimits', bmsSettings.settings_valid ? (Number(bmsSettings.jk_balance_start_mv || 0) / 1000).toFixed(3) + ' V / ' + bmsSettings.jk_balance_trigger_mv + ' mV' : '-');
+          setText('jkStatusAge', bmsSettings.jk_alarm_valid ? Math.floor(Number(bmsSettings.jk_status_age_ms || 0) / 1000) + ' s' : 'stale / unavailable');
+          if (!bmsSettings.connected) {
+            jkAlarmList.textContent = 'JK BMS is offline; current alarm status is unavailable.';
+          } else if (!bmsSettings.jk_alarm_valid) {
+            jkAlarmList.textContent = 'Waiting for a fresh JK status frame.';
+          } else if (jkAlarms.length === 0) {
+            jkAlarmList.textContent = 'No active errors or alerts.';
+          } else {
+            jkAlarms.forEach((alarm) => {
+              const item = document.createElement('div');
+              item.className = 'bad';
+              item.textContent = alarm.name || ('JK alert bit ' + alarm.bit);
+              jkAlarmList.appendChild(item);
+            });
+          }
+          if (!bmsSettings.jk_alarm_valid && bmsSettings.jk_alarm_frame_valid && jkAlarms.length) {
+            jkAlarms.forEach((alarm) => {
+              const item = document.createElement('div');
+              item.className = 'bad';
+              item.textContent = 'Last reported: ' + (alarm.name || ('JK alert bit ' + alarm.bit));
+              jkAlarmList.appendChild(item);
+            });
+          }
+          const wireMask = Number(bmsSettings.jk_wire_resistance_bitmap || 0) >>> 0;
+          if (bmsSettings.jk_wire_resistance_valid && wireMask) {
+            const warnedCells = [];
+            for (let i = 0; i < 32; i++) if (wireMask & (1 << i)) warnedCells.push(i + 1);
+            const wire = document.createElement('div');
+            wire.className = 'bad';
+            wire.textContent = 'Balance-wire resistance warning: cell(s) ' + warnedCells.join(', ') + ' (' + (bmsSettings.jk_wire_resistance_hex || '-') + ')';
+            jkAlarmList.appendChild(wire);
+          }
+          const voltageValues = Array.isArray(cells.voltages_v) ? cells.voltages_v.map(Number).filter((v) => Number.isFinite(v) && v > 0) : [];
+          if (voltageValues.length > 1) {
+            const minV = Math.min(...voltageValues);
+            const maxV = Math.max(...voltageValues);
+            const spreadMv = Math.round((maxV - minV) * 1000);
+            if (spreadMv >= 30) {
+              const spread = document.createElement('div');
+              spread.className = 'bad';
+              spread.textContent = 'Cell voltage spread is high: ' + spreadMv + ' mV (cell ' + (voltageValues.indexOf(maxV) + 1) + ' highest, cell ' + (voltageValues.indexOf(minV) + 1) + ' lowest).';
+              jkAlarmList.appendChild(spread);
+            }
+          }
+          const raw = document.createElement('div');
+          const alarmBitmap = Number(bmsSettings.jk_alarm_bitmap || 0) >>> 0;
+          raw.className = alarmBitmap ? 'bad' : 'muted';
+          raw.style.marginTop = '8px';
+          raw.textContent = 'JK errors bitmap: ' + (bmsSettings.jk_alarm_valid ? bmsSettings.jk_alarm_hex : (bmsSettings.jk_alarm_last_hex || 'unavailable')) +
+            (bmsSettings.jk_alarm_valid ? '' : ' (last received; current status unavailable)');
+          jkAlarmList.appendChild(raw);
+        }
+        const jkBleDiagnostics = byId('jkBleDiagnostics');
+        if (jkBleDiagnostics && bmsSettings.model === 'jkong') {
+          setText('jkBleState', bmsSettings.ble_state || '-');
+          setText('jkBleLink', bmsSettings.connected ? 'connected' : 'disconnected');
+          setText('jkBleAge', bmsSettings.ble_data_valid ? Math.floor(Number(bmsSettings.ble_data_age_ms) / 1000) + ' s' : 'no valid frame');
+          setText('jkBleFrames', (bmsSettings.ble_frame_count ?? 0) + ' / ' + (bmsSettings.ble_checksum_fail_count ?? 0));
+          setText('jkBleNotifications', (bmsSettings.ble_notification_count ?? 0) + ' / ' + (bmsSettings.ble_notification_bytes ?? 0));
+          setText('jkBleNotify', (bmsSettings.ble_notify_cccd_found ? 'CCCD found' : 'CCCD missing') + ', ' + (bmsSettings.ble_notify_subscribed ? 'subscribed' : 'not subscribed'));
+          setText('jkBleLastRequest', Number(bmsSettings.ble_request_count || 0) === 0 ? 'none' : ('0x' + Number(bmsSettings.ble_last_request_command).toString(16).toUpperCase() + ' / ' + (bmsSettings.ble_last_request_ok ? 'accepted' : 'not accepted')));
+          setText('jkBleAlarmBitmap', bmsSettings.jk_alarm_frame_valid ? (bmsSettings.jk_alarm_last_hex || '-') : 'no JK status frame received');
+        }
         const dalyInfo = byId('dalyBalanceInfo');
         if (dalyInfo) {
           const supported = bmsSettings.model === 'daly';
@@ -629,9 +812,11 @@ __UI_SHARED_JS__
         setText('socText', soc + '%');
         renderCells(data, Number(pack.voltage_v || 0));
       } catch (e) {
-        setText('pollState', 'offline');
+        setText('pollState', 'Update error');
         byId('pollState').className = 'pill offline';
+        byId('pollState').title = e && e.name === 'AbortError' ? 'Telemetry request timed out after 8 seconds' : String(e && e.message ? e.message : e);
       } finally {
+        clearTimeout(requestTimeout);
         refreshInFlight = false;
       }
     }
@@ -705,7 +890,7 @@ extern const char INVERTER_HTML[] PROGMEM = R"rawliteral(
         <div class="stat"><div class="label">Pack voltage</div><div class="value" id="packVoltage">-</div></div>
         <div class="stat"><div class="label">Current / SOC</div><div class="value" id="currentSoc">-</div></div>
       </div>
-      <div id="message" class="muted" style="margin-top:12px">Loading inverter state…</div>
+      <div id="message" class="muted" style="margin-top:12px"></div>
     </div>
     __INVERTER_TECHNICAL__
   </div>
@@ -753,9 +938,8 @@ extern const char BALANCER_HTML[] PROGMEM = R"rawliteral(
     .value{font-size:20px;font-weight:700;margin-top:5px;overflow-wrap:anywhere}
     .grid-cells{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-top:12px}
     .cell{padding:10px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
-    .cell.good{border-color:var(--ok)} .cell.warn{border-color:var(--warn)} .cell.bad{border-color:var(--bad)}
     .cell-name{color:var(--muted);font-size:12px}.cell-voltage{font-weight:700;margin-top:5px}
-    .cell-delta{color:var(--muted);font-size:11px;margin-top:4px}
+    .cell-delta{color:var(--muted);font-size:11px;margin-top:4px}.cell-delta.good{color:var(--ok)}.cell-delta.warn{color:var(--warn)}.cell-delta.bad{color:var(--bad)}
     .settings-form{margin-top:10px;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--panel2)}
     .settings-form .form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:12px}
     .settings-form label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:13px}
@@ -778,7 +962,7 @@ extern const char BALANCER_HTML[] PROGMEM = R"rawliteral(
         <div class="stat"><div class="label">Cell delta</div><div class="value" id="cellDelta">-</div></div>
         <div class="stat"><div class="label">Cell data age</div><div class="value" id="dataAge">-</div></div>
       </div>
-      <div id="message" class="muted" style="margin-top:12px">Waiting for data…</div>
+      <div id="message" class="muted" style="margin-top:12px"></div>
     </div>
     <div class="card">
       <div class="stats">
@@ -847,7 +1031,6 @@ __UI_SHARED_JS__
         const cell = document.createElement('div');
         cell.className = 'cell';
         const { deviation, tone } = cellDeviation(mv / 1000, average, maxDiff);
-        if (tone) cell.classList.add(tone);
         const name = document.createElement('div');
         name.className = 'cell-name';
         name.textContent = 'Cell ' + (index + 1);
@@ -855,7 +1038,7 @@ __UI_SHARED_JS__
         voltage.className = 'cell-voltage';
         voltage.textContent = (mv / 1000).toFixed(3) + ' V';
         const delta = document.createElement('div');
-        delta.className = 'cell-delta';
+        delta.className = 'cell-delta' + (tone ? ' ' + tone : '');
         delta.textContent = (deviation > 0 ? '+' : '') + deviation + ' mV';
         cell.append(name, voltage, delta);
         grid.append(cell);

@@ -3,3 +3,6 @@
 .vscode
 /include/config.h
 /include/custom_ui_theme.h
+
+# Locally built firmware images
+/firmware/

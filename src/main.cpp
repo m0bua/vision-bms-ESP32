@@ -27,7 +27,7 @@
 
 constexpr uint8_t BMS_REG_COUNT = 0x24; // 0x0000..0x0023
 constexpr size_t BMS_RAW_REGS = BMS_REG_COUNT;
-constexpr size_t JSON_DOC_CAPACITY = 12288;
+constexpr size_t JSON_DOC_CAPACITY = 16384;
 constexpr uint32_t CONFIG_MAGIC = 0x424D5301UL;
 constexpr uint16_t CONFIG_VERSION = 1;
 constexpr char CONFIG_NAMESPACE[] = "bmscfg";
@@ -255,7 +255,6 @@ extern const char SETUP_HTML[] PROGMEM;
 
 void handleSetup();
 void handleDashboard();
-void handleDashboardData();
 void handleBalancer();
 void handleLogs();
 String buildTopNavHtml(const char *activePage);
@@ -399,6 +398,13 @@ String formatHex16(uint16_t value)
 {
   char buf[8];
   snprintf(buf, sizeof(buf), "0x%04X", value);
+  return String(buf);
+}
+
+String formatHex32(uint32_t value)
+{
+  char buf[11];
+  snprintf(buf, sizeof(buf), "0x%08lX", (unsigned long)value);
   return String(buf);
 }
 
@@ -2695,6 +2701,8 @@ void handleBms()
   }
   String technical = "<details class='card tech'><summary>Technical diagnostics</summary>";
   technical.reserve(3072);
+  if (strcmp(cfg.bmsModel, "jkong") == 0 && strcmp(cfg.bmsTransport, "bluetooth") == 0)
+    technical += "<div class='card' id='jkBleDiagnostics'><h3>JK Bluetooth diagnostics</h3><div>BLE state: <strong id='jkBleState'>-</strong> | link: <strong id='jkBleLink'>-</strong> | latest valid data: <strong id='jkBleAge'>-</strong></div><div>Valid frames / checksum failures: <strong id='jkBleFrames'>-</strong></div><div>Notifications / bytes: <strong id='jkBleNotifications'>-</strong> | notify: <strong id='jkBleNotify'>-</strong></div><div>Last request: <strong id='jkBleLastRequest'>-</strong> | last JK errors bitmap: <strong id='jkBleAlarmBitmap'>-</strong></div></div>";
   technical += String("<div class='card'><h3>BMS state and flags</h3><div>CPU temperature: ") + String(temperatureRead(), 1) + " C | Active ID: " + String(bms.activeSlaveId) + " | Last tried: " + String(bms.lastTriedSlaveId) + "</div><div>Operating: " + operatingStateText() + " | Health: " + healthText() + " | Errors: " + String(bms.errorCount) + "</div><div>Status: " + formatHex16(bms.status) + " (" + statusFlagsText() + ") | Warning: " + formatHex16(bms.warning) + " (" + warningFlagsText() + ") | Protect: " + formatHex16(bms.protect) + " (" + protectFlagsText() + ")</div><div>Cycles: " + String(bms.cycles) + " | Cells: " + String(bms.cellCount) + " | Temp sensors: " + String(bms.tempSensorCount) + " | Raw temperatures: " + formatIntArray(bms.tempSensors, bms.tempSensorCount) + "</div></div>";
   technical += String("<div class='card'><h3>Polling and CRC</h3><div>Polls: ") + String(dbg.pollCount) + " | Success: " + String(dbg.successCount) + " | Fail: " + String(dbg.failCount) + " | Last error: " + failReasonText(dbg.lastFailReason) + "</div><div>Last poll: " + String(dbg.lastPollDurationMs) + " ms | Last frame length: " + String(dbg.lastFrameLen) + " | CRC received: " + formatHex16(bms.crcReceived) + " | calculated: " + formatHex16(bms.crcCalculated) + "</div></div>";
   technical += buildDiagRawRegistersHtml() + buildDiagLastBmsFrameHtml() + "</details>";
@@ -3801,8 +3809,8 @@ void fillTelemetryJson(JsonObject root)
   debug["can_msgs_to_tx"] = dbg.canStatus.msgs_to_tx;
 
   JsonObject pack = root.createNestedObject("pack");
-  pack["voltage_v"] = serialized(formatJsonFloat(bms.packV));
-  pack["current_a"] = serialized(formatJsonFloat(bms.current));
+  pack["voltage_v"] = isfinite(bms.packV) ? bms.packV : 0.0f;
+  pack["current_a"] = isfinite(bms.current) ? bms.current : 0.0f;
   pack["soc_pct"] = bms.soc;
   pack["soh_pct"] = bms.soh;
 
@@ -3849,14 +3857,14 @@ void fillTelemetryJson(JsonObject root)
 
   JsonObject cells = root.createNestedObject("cells");
   cells["count"] = bms.cellCount ? bms.cellCount : 15;
-  cells["min_v"] = serialized(formatJsonFloat(bms.minCellV));
-  cells["avg_v"] = serialized(formatJsonFloat(bms.avgCellV));
-  cells["max_v"] = serialized(formatJsonFloat(bms.maxCellV));
-  cells["delta_v"] = serialized(formatJsonFloat(bms.cellDeltaV));
+  cells["min_v"] = isfinite(bms.minCellV) ? bms.minCellV : 0.0f;
+  cells["avg_v"] = isfinite(bms.avgCellV) ? bms.avgCellV : 0.0f;
+  cells["max_v"] = isfinite(bms.maxCellV) ? bms.maxCellV : 0.0f;
+  cells["delta_v"] = isfinite(bms.cellDeltaV) ? bms.cellDeltaV : 0.0f;
   JsonArray cellVoltages = cells.createNestedArray("voltages_v");
   for (int i = 0; i < 32; i++)
   {
-    cellVoltages.add(serialized(formatJsonFloat(bms.cellVolts[i])));
+    cellVoltages.add(isfinite(bms.cellVolts[i]) ? bms.cellVolts[i] : 0.0f);
   }
 
   JsonArray rawRegs = diagnostics.createNestedArray("raw_regs");
@@ -3880,13 +3888,15 @@ void fillTelemetryJson(JsonObject root)
   const BmsBleSnapshot bmsBle = getBmsBleSnapshot();
   const bool bmsBleTransport = configuredBmsBleModel() != BMS_BLE_MODEL_NONE;
   bmsSection["connected"] = bmsBleTransport ? bmsBle.connected : bms.online;
-  bmsSection["ble_state"] = bmsBleTransport ? bmsBle.state : "not used";
+  bmsSection["ble_state"] = String(bmsBleTransport ? bmsBle.state : "not used");
   bmsSection["ble_address"] = bmsBleTransport && isValidBleAddress(cfg.bmsBleAddress) ? cfg.bmsBleAddress : "";
   bmsSection["ble_response_count"] = bmsBle.responseCount;
   bmsSection["ble_notification_count"] = bmsBle.notificationCount;
   bmsSection["ble_notification_bytes"] = bmsBle.notificationBytes;
   bmsSection["ble_frame_count"] = bmsBle.frameCount;
   bmsSection["ble_checksum_fail_count"] = bmsBle.checksumFailCount;
+  bmsSection["ble_data_valid"] = bmsBle.cellsValid;
+  bmsSection["ble_data_age_ms"] = bmsBle.cellsValid ? (uint32_t)(millis() - bmsBle.updateMs) : 0;
   bmsSection["ble_notify_cccd_found"] = bmsBle.notifyCccdFound;
   bmsSection["ble_notify_subscribed"] = bmsBle.notifySubscribed;
   bmsSection["ble_write_supported"] = bmsBle.writeSupported;
@@ -3901,7 +3911,59 @@ void fillTelemetryJson(JsonObject root)
   bmsSection["settings_write_status"] = bmsBle.settingsWriteStatus;
   bmsSection["settings_write_command"] = bmsBle.settingsWriteCommand;
   bmsSection["device_info_valid"] = bmsBle.deviceInfoValid;
-  bmsSection["device_id"] = bmsBle.deviceInfoValid ? bmsBle.deviceId : "";
+  bmsSection["device_id"] = String(bmsBle.deviceInfoValid ? bmsBle.deviceId : "");
+  const bool jkBmsConfigured = strcmp(cfg.bmsModel, "jkong") == 0;
+  const bool jkAlarmRecent = jkBmsConfigured && bmsBleTransport && bmsBle.connected && bmsBle.cellsValid &&
+                             bmsBle.jkAlarmValid && millis() - bmsBle.updateMs < 10000UL;
+  bmsSection["jk_alarm_valid"] = jkAlarmRecent;
+  bmsSection["jk_alarm_frame_valid"] = jkBmsConfigured && bmsBleTransport && bmsBle.jkAlarmValid;
+  bmsSection["jk_alarm_bitmap"] = jkAlarmRecent ? bmsBle.jkAlarmBitmap : 0;
+  bmsSection["jk_alarm_hex"] = jkAlarmRecent ? formatHex32(bmsBle.jkAlarmBitmap) : "";
+  bmsSection["jk_alarm_last_hex"] = jkBmsConfigured && bmsBleTransport && bmsBle.jkAlarmValid ? formatHex32(bmsBle.jkAlarmBitmap) : "";
+  const bool jkWireResistanceRecent = jkBmsConfigured && bmsBleTransport && bmsBle.connected && bmsBle.cellsValid &&
+                                      bmsBle.jkWireResistanceValid && millis() - bmsBle.updateMs < 10000UL;
+  bmsSection["jk_wire_resistance_valid"] = jkWireResistanceRecent;
+  bmsSection["jk_wire_resistance_bitmap"] = jkWireResistanceRecent ? bmsBle.jkWireResistanceBitmap : 0;
+  bmsSection["jk_wire_resistance_hex"] = jkWireResistanceRecent ? formatHex32(bmsBle.jkWireResistanceBitmap) : "";
+  const bool jkBalanceRecent = jkBmsConfigured && bmsBleTransport && bmsBle.connected && bmsBle.cellsValid &&
+                               bmsBle.jkBalanceStateValid && millis() - bmsBle.updateMs < 10000UL;
+  bmsSection["jk_balance_state_valid"] = jkBalanceRecent;
+  bmsSection["jk_balance_action"] = jkBalanceRecent ? bmsBle.jkBalanceAction : 0;
+  bmsSection["jk_balance_current_a"] = jkBalanceRecent ? (float)bmsBle.jkBalanceCurrentMa / 1000.0f : 0.0f;
+  bmsSection["jk_status_byte_201"] = jkBalanceRecent ? bmsBle.jkStatusByte201 : 0;
+  bmsSection["jk_balance_last_action"] = jkBmsConfigured && bmsBleTransport && bmsBle.jkBalanceStateValid ? bmsBle.jkBalanceAction : 0;
+  bmsSection["jk_balance_last_current_a"] = jkBmsConfigured && bmsBleTransport && bmsBle.jkBalanceStateValid ? (float)bmsBle.jkBalanceCurrentMa / 1000.0f : 0.0f;
+  bmsSection["jk_status_byte_201_last"] = jkBmsConfigured && bmsBleTransport && bmsBle.jkBalanceStateValid ? bmsBle.jkStatusByte201 : 0;
+  bmsSection["jk_balancer_enabled_setting_valid"] = jkBmsConfigured && bmsBleTransport && bmsBle.settingsValid;
+  bmsSection["jk_balancer_enabled_setting"] = jkBmsConfigured && bmsBleTransport && bmsBle.settingsValid && bmsBle.settingsRaw[0x1F] != 0;
+  bmsSection["jk_balance_start_mv"] = jkBmsConfigured && bmsBleTransport && bmsBle.settingsValid ? bmsBle.balanceStartMillivolts : 0;
+  bmsSection["jk_balance_trigger_mv"] = jkBmsConfigured && bmsBleTransport && bmsBle.settingsValid ? bmsBle.balanceTriggerMillivolts : 0;
+  bmsSection["jk_status_age_ms"] = bmsBle.jkAlarmValid ? (uint32_t)(millis() - bmsBle.updateMs) : 0;
+  JsonArray jkAlarms = bmsSection.createNestedArray("jk_alarms");
+  static const char *const JK_ALARM_NAMES[] = {
+      "Balance wire resistance alarm", "MOSFET over-temperature", "Cell count differs from configured count", nullptr,
+      "Battery fully charged", "Battery pack over-voltage", "Charge over-current", "Charge short circuit",
+      "Charge over-temperature", "Charge under-temperature", "Auxiliary CPU communication fault",
+      "Cell under-voltage", "Battery pack under-voltage", "Discharge over-current", "Discharge short circuit",
+      "Discharge over-temperature", "Charging MOSFET abnormal", "Discharging MOSFET abnormal", "GPS disconnected",
+      "Password change reminder", "Discharge activation failure", "Battery over-temperature",
+      "Temperature sensor anomaly", "Parallel module anomaly", "Short-circuit protection release failed",
+      "Discharge over-current protection II", "Discharge over-current protection III",
+      "Discharge under-temperature", "GPS remote lock", nullptr, nullptr, nullptr};
+  if (jkBmsConfigured && bmsBleTransport && bmsBle.jkAlarmValid)
+    for (uint8_t bit = 0; bit < sizeof(JK_ALARM_NAMES) / sizeof(JK_ALARM_NAMES[0]); ++bit)
+      if (JK_ALARM_NAMES[bit] != nullptr && (bmsBle.jkAlarmBitmap & (1UL << bit)))
+      {
+        JsonObject alarm = jkAlarms.createNestedObject();
+        alarm["bit"] = bit;
+        alarm["name"] = JK_ALARM_NAMES[bit];
+      }
+      else if (JK_ALARM_NAMES[bit] == nullptr && (bmsBle.jkAlarmBitmap & (1UL << bit)))
+      {
+        JsonObject alarm = jkAlarms.createNestedObject();
+        alarm["bit"] = bit;
+        alarm["name"] = String("Unmapped/reserved JK alarm bit ") + String(bit);
+      }
   const bool dalyBmsConfigured = strcmp(cfg.bmsModel, "daly") == 0;
   const uint32_t dalyStateAge = bmsBleTransport ? (uint32_t)(millis() - bmsBle.updateMs) : (uint32_t)(millis() - bms.lastUpdateMs);
   const uint32_t dalyBalanceAge = bmsBleTransport ? (uint32_t)(millis() - bmsBle.dalyBalanceUpdateMs) : (uint32_t)(millis() - bms.dalyBalanceUpdateMs);
@@ -3963,7 +4025,7 @@ void fillTelemetryJson(JsonObject root)
   balancer["model"] = cfg.balancerModel;
   balancer["enabled"] = bal.enabled;
   balancer["connected"] = bal.connected;
-  balancer["state"] = safeBalancerState(bal.state);
+  balancer["state"] = String(safeBalancerState(bal.state));
   // The BLE task's snapshot text may be transient while the device is
   // disconnected. Only publish the validated configured address here.
   balancer["address"] = isValidBleAddress(cfg.dalyBleAddress) ? cfg.dalyBleAddress : "";
@@ -3998,7 +4060,7 @@ void fillTelemetryJson(JsonObject root)
   char balRaw[24] = "";
   if (bal.balanceRawValid)
     snprintf(balRaw, sizeof(balRaw), "%02X %02X %02X %02X %02X %02X %02X %02X", bal.balanceRaw[0], bal.balanceRaw[1], bal.balanceRaw[2], bal.balanceRaw[3], bal.balanceRaw[4], bal.balanceRaw[5], bal.balanceRaw[6], bal.balanceRaw[7]);
-  balancer["balance_raw_hex"] = balRaw;
+  balancer["balance_raw_hex"] = String(balRaw);
   const uint32_t balStateAgeMs = (uint32_t)(millis() - bal.balanceStateUpdateMs);
   const bool balStateRecent = bal.connected && bal.balanceStateValid && balStateAgeMs < 10000UL;
   balancer["balance_state_valid"] = balStateRecent;
@@ -4018,6 +4080,26 @@ void fillTelemetryJson(JsonObject root)
   inverter["tx_fail_count"] = cfg.enableDeyeCan ? dbg.canTxFail : 0;
 }
 
+bool sendJsonValue(JsonVariantConst value)
+{
+  const size_t expectedLength = measureJson(value);
+  String json;
+  if (!json.reserve(expectedLength + 1))
+  {
+    server.send(503, "application/json", "{\"error\":\"JSON response allocation failed\"}");
+    return false;
+  }
+  const size_t writtenLength = serializeJson(value, json);
+  if (writtenLength != expectedLength || json.length() != expectedLength)
+  {
+    server.send(500, "application/json", "{\"error\":\"JSON response was incomplete\"}");
+    return false;
+  }
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  server.send(200, "application/json", json);
+  return true;
+}
+
 void handleJson()
 {
   DynamicJsonDocument doc(JSON_DOC_CAPACITY);
@@ -4030,47 +4112,7 @@ void handleJson()
     return;
   }
 
-  String json;
-  json.reserve(measureJson(doc) + 1);
-  serializeJson(doc, json);
-  server.send(200, "application/json", json);
-}
-
-void handleDashboardData()
-{
-  DynamicJsonDocument doc(2048);
-  JsonObject root = doc.to<JsonObject>();
-  JsonObject bmsObject = root.createNestedObject("bms");
-  JsonObject status = bmsObject.createNestedObject("status");
-  status["online"] = cfg.enableBms && bms.online;
-  JsonObject pack = bmsObject.createNestedObject("pack");
-  pack["voltage_v"] = serialized(formatJsonFloat(cfg.enableBms ? bms.packV : 0.0f));
-  pack["current_a"] = serialized(formatJsonFloat(cfg.enableBms ? bms.current : 0.0f));
-  pack["soc_pct"] = cfg.enableBms ? bms.soc : 0;
-  pack["soh_pct"] = cfg.enableBms ? bms.soh : 0;
-  JsonObject cells = bmsObject.createNestedObject("cells");
-  const uint8_t bmsCellCount = cfg.enableBms && bms.online ? (uint8_t)min((uint16_t)32, bms.cellCount) : 0;
-  cells["count"] = bmsCellCount;
-  JsonArray voltages = cells.createNestedArray("voltages_v");
-  for (uint8_t i = 0; i < bmsCellCount; ++i)
-    voltages.add(serialized(formatJsonFloat(bms.cellVolts[i])));
-
-  const DalyBleSnapshot snapshot = getDalyBleSnapshot();
-  JsonObject balancer = root.createNestedObject("balancer");
-  const bool balancerEnabled = cfg.enableDalyBalancerBt && snapshot.enabled;
-  balancer["enabled"] = balancerEnabled;
-  balancer["cells_valid"] = balancerEnabled && snapshot.cellsValid;
-  JsonArray balancerCells = balancer.createNestedArray("cells_mv");
-  if (balancerEnabled && snapshot.cellsValid)
-  {
-    for (uint8_t i = 0; i < snapshot.cellCount; ++i)
-      balancerCells.add(snapshot.cellMillivolts[i]);
-  }
-
-  String json;
-  json.reserve(measureJson(doc) + 1);
-  serializeJson(doc, json);
-  server.send(200, "application/json", json);
+  sendJsonValue(doc.as<JsonVariantConst>());
 }
 
 void handleJsonPath()
@@ -4124,10 +4166,7 @@ void handleJsonPath()
     path = path.substring(slash + 1);
   }
 
-  String json;
-  json.reserve(measureJson(value) + 1);
-  serializeJson(value, json);
-  server.send(200, "application/json", json);
+  sendJsonValue(value);
 }
 
 void setup()
@@ -4211,10 +4250,6 @@ void setup()
   server.on("/", []() {
     if (dashboardMayBePublic() || requireRequestAuthorization())
       handleRoot();
-  });
-  server.on("/dashboard/data", []() {
-    if (dashboardMayBePublic() || requireRequestAuthorization())
-      handleDashboardData();
   });
   onAuthenticated("/bms", handleBms);
   onAuthenticated("/setup", handleSetup);
