@@ -4282,11 +4282,15 @@ void setup()
   onAuthenticated("/logs", handleLogs);
   onAuthenticated("/log", handleLog);
   onAuthenticated("/log-stream", handleLogStream);
-  onAuthenticated("/json", handleJson);
+  server.on("/json", []() {
+    if (dashboardMayBePublic() || requireRequestAuthorization())
+      handleJson();
+  });
   server.onNotFound([]() {
-    if (requireRequestAuthorization())
+    const bool isJsonPath = server.uri().startsWith("/json/");
+    if ((isJsonPath && dashboardMayBePublic()) || requireRequestAuthorization())
     {
-      if (server.uri().startsWith("/json/"))
+      if (isJsonPath)
         handleJsonPath();
       else
         handleNotFound();
